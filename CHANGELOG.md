@@ -3,6 +3,14 @@
 All notable changes to `rusty_dds`. Dates are release dates; every performance
 figure is reproducible from the repo with the command given beside it.
 
+## [0.11.7](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.6...v0.11.7) - 2026-12-05
+
+### Other
+
+- 5,635 active installs
+- 5,625 active installs
+- 5,039 active installs
+
 ## [0.11.6](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.5...v0.11.6) - 2026-11-25
 
 ### Fixed
