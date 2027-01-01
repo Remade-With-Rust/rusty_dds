@@ -403,7 +403,7 @@ mod tests {
             let (mut a, mut b) = match case % 5 {
                 0 | 1 => (to_565(extrema_opaque(&px).0), to_565(extrema_opaque(&px).1)),
                 2 => (r as u16, (r >> 16) as u16),
-                3 => (0xFFFF & !((r & 0x0821) as u16), (r >> 20) as u16 & 0x0821),
+                3 => (!((r & 0x0821) as u16), (r >> 20) as u16 & 0x0821),
                 _ => (
                     r as u16,
                     (r as u16).wrapping_add(1 << [0, 5, 11][case as usize % 3]),
@@ -447,7 +447,7 @@ mod tests {
                 // One index everywhere, or everywhere but one pixel: singular
                 // and near-singular systems.
                 0 => (r & 3) as u32 * 0x5555_5555,
-                1 => (r & 3) as u32 * 0x5555_5555 ^ 1 << ((r >> 8) & 31),
+                1 => ((r & 3) as u32 * 0x5555_5555) ^ (1 << ((r >> 8) & 31)),
                 _ => (r >> 32) as u32,
             };
             let got = super::bc1_ls_565_avx2(&px, table);

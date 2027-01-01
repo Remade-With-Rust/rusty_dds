@@ -105,6 +105,7 @@ pub(super) type Halves = [[i16; 16]; 3];
 
 /// Fit indices for one palette; returns (indices, SSE in half-bits domain).
 /// Scalar twin and oracle for the AVX2 fit.
+#[allow(clippy::needless_range_loop)]
 pub(super) fn fit_scalar(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     let mut idx = [0u8; 16];
     let mut err = 0i64;

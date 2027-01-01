@@ -857,10 +857,10 @@ mod tests {
             assert_eq!((u32::from(opaque(lsb)) << lsb) >> 16, 255);
         }
         for (i, w) in [0, 9, 18, 27, 37, 46, 55, 64].into_iter().enumerate() {
-            assert_eq!(((i as i32) << 13) * i32::from(SCALE3) >> 16, w);
+            assert_eq!((((i as i32) << 13) * i32::from(SCALE3)) >> 16, w);
         }
         for (i, w) in [0, 21, 43, 64].into_iter().enumerate() {
-            assert_eq!(((i as i32) << 14) * i32::from(SCALE2) >> 16, w);
+            assert_eq!((((i as i32) << 14) * i32::from(SCALE2)) >> 16, w);
         }
     }
 
