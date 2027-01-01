@@ -457,6 +457,35 @@ impl Bits {
     }
 }
 
+/// The 4x4 pixels starting at `rgba[start]`, rows `stride` floats apart. The
+/// block lies wholly inside the surface, so no coordinate needs clamping.
+#[inline]
+fn gather_whole(rgba: &[f32], start: usize, stride: usize) -> [[f32; 4]; 16] {
+    let mut px = [[0f32; 4]; 16];
+    for (row, dst) in px.chunks_exact_mut(4).enumerate() {
+        let src = &rgba[start + row * stride..][..16];
+        for (d, s) in dst.iter_mut().zip(src.chunks_exact(4)) {
+            d.copy_from_slice(s);
+        }
+    }
+    px
+}
+
+/// The pixels of block (`bx`, `by`), repeating the last column and row where
+/// the block hangs over the surface.
+fn gather_clamped(rgba: &[f32], w: usize, h: usize, bx: usize, by: usize) -> [[f32; 4]; 16] {
+    let mut px = [[0f32; 4]; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            let x = (bx * 4 + col).min(w - 1);
+            let y = (by * 4 + row).min(h - 1);
+            let i = (y * w + x) * 4;
+            px[row * 4 + col] = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+        }
+    }
+    px
+}
+
 /// Encode a full RGBA f32 slice to BC6H_UF16 mode-11 blocks.
 pub(crate) fn encode_slice_uf16(
     rgba: &[f32],
@@ -483,15 +512,11 @@ pub(crate) fn encode_slice_uf16(
     }
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
-            let mut px = [[0f32; 4]; 16];
-            for row in 0..4 {
-                for col in 0..4 {
-                    let x = (bx * 4 + col).min(w - 1);
-                    let y = (by * 4 + row).min(h - 1);
-                    let i = (y * w + x) * 4;
-                    px[row * 4 + col] = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
-                }
-            }
+            let px = if bx * 4 + 4 <= w && by * 4 + 4 <= h {
+                gather_whole(rgba, (by * 4 * w + bx * 4) * 4, w * 4)
+            } else {
+                gather_clamped(rgba, w, h, bx, by)
+            };
             let oi = (by * blocks_x + bx) * 16;
             encode_block_uf16(&px, &mut out[oi..oi + 16]);
         }
