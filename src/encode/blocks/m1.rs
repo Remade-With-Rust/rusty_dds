@@ -340,23 +340,17 @@ fn ls_endpoints(
 }
 
 /// 6-bit quantizer under a shared p-bit: dequant v7=(q<<1)|p, v8=(v7<<1)|(v7>>6).
+///
+/// The reconstruction levels are `4q + 2p` for `q < 32` and `4q + 2p + 1` above,
+/// so with `t = c - 2p` the nearest one, ties to the lower `q`, is
+/// `(t + 1) >> 2` below 128 and `t >> 2` from there on. The result is always in
+/// `0..=63`; the 512 cases are checked against the candidate search in tests.
 fn quantize6p(c: [u8; 3], p: u8) -> [u8; 3] {
-    let mut q = [0u8; 3];
-    for i in 0..3 {
-        let base = c[i] >> 2;
-        let mut bq = base.min(63);
-        let mut be = i32::MAX;
-        for cand in base.saturating_sub(1)..=(base + 1).min(63) {
-            let r = unquant6p_chan(cand, p);
-            let e = (r as i32 - c[i] as i32).pow(2);
-            if e < be {
-                be = e;
-                bq = cand;
-            }
-        }
-        q[i] = bq;
-    }
-    q
+    let q = |v: u8| {
+        let t = (v as u32).saturating_sub(2 * p as u32);
+        ((t + 1 - (t >> 7)) >> 2) as u8
+    };
+    [q(c[0]), q(c[1]), q(c[2])]
 }
 
 #[inline]
@@ -401,4 +395,39 @@ fn pack(
         bw.write_bits(v as u32, bits);
     }
     bw.into_array()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The candidate search [`quantize6p`] replaces, kept as its oracle.
+    fn quantize6p_search(c: [u8; 3], p: u8) -> [u8; 3] {
+        let mut q = [0u8; 3];
+        for i in 0..3 {
+            let base = c[i] >> 2;
+            let mut bq = base.min(63);
+            let mut be = i32::MAX;
+            for cand in base.saturating_sub(1)..=(base + 1).min(63) {
+                let r = unquant6p_chan(cand, p);
+                let e = (r as i32 - c[i] as i32).pow(2);
+                if e < be {
+                    be = e;
+                    bq = cand;
+                }
+            }
+            q[i] = bq;
+        }
+        q
+    }
+
+    #[test]
+    fn quantize6p_matches_search_exhaustively() {
+        for p in 0..2u8 {
+            for v in 0..=255u8 {
+                let c = [v, 255 - v, v ^ 0x55];
+                assert_eq!(quantize6p(c, p), quantize6p_search(c, p), "v {v} p {p}");
+            }
+        }
+    }
 }
