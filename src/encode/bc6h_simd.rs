@@ -9,7 +9,19 @@
 
 use std::arch::x86_64::*;
 
-use super::bc6h::Halves;
+use super::bc6h::{Halves, W4};
+
+/// `(64 - w, w)` for the sixteen palette weights, as `madd` operand pairs.
+static W4_PAIRS: [i16; 32] = {
+    let mut t = [0i16; 32];
+    let mut k = 0;
+    while k < 16 {
+        t[2 * k] = (64 - W4[k]) as i16;
+        t[2 * k + 1] = W4[k] as i16;
+        k += 1;
+    }
+    t
+};
 
 /// Sixteen RGBA f32 pixels, rows `stride` floats apart, to UF16 half bits:
 /// (r, g, b) in the module's pixel order, and the channel extremes as eight
@@ -124,6 +136,59 @@ pub(super) unsafe fn halves_avx2(px: &[[f32; 4]; 16], halves: &mut Halves) -> ([
     ([e[0], e[1], e[2]], [e[4], e[5], e[6]])
 }
 
+/// The sixteen-entry palette, one register per channel, from unquantized
+/// endpoints `[a r, g, b, _, b r, g, b, _]` in `u16` lanes. Entries come out in
+/// the order 0..4, 8..12 | 4..8, 12..16, which a 16-to-32-bit unpack turns into
+/// 0..8 and 8..16.
+///
+/// # Exactness
+///
+/// `a * (64 - w) + b * w + 32` needs 23 bits. Biasing both endpoints by -32768
+/// makes them `i16` and moves the sum by exactly `64 * 32768`, which the shift
+/// by 6 turns back into 32768, so the bias is undone after the narrowing pack.
+/// The final `(v * 31) >> 6` is the high half of `v * (31 << 10)`.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn palette_lanes(uq: __m128i) -> [__m256i; 3] {
+    let bias = _mm256_set1_epi16(i16::MIN);
+    let round = _mm256_set1_epi32(32);
+    let scale = _mm256_set1_epi16(31 << 10);
+    let w0 = _mm256_loadu_si256(W4_PAIRS.as_ptr() as *const __m256i);
+    let w1 = _mm256_loadu_si256(W4_PAIRS.as_ptr().add(16) as *const __m256i);
+    let ab = _mm_unpacklo_epi16(uq, _mm_unpackhi_epi64(uq, uq));
+    let ab = _mm256_xor_si256(_mm256_broadcastsi128_si256(ab), bias);
+    let channel = |p: __m256i| {
+        let lo = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(p, w0), round), 6);
+        let hi = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(p, w1), round), 6);
+        _mm256_mulhi_epu16(_mm256_xor_si256(_mm256_packs_epi32(lo, hi), bias), scale)
+    };
+    [
+        channel(_mm256_shuffle_epi32(ab, 0x00)),
+        channel(_mm256_shuffle_epi32(ab, 0x55)),
+        channel(_mm256_shuffle_epi32(ab, 0xAA)),
+    ]
+}
+
+/// [`palette_lanes`] into arrays in entry order.
+///
+/// # Safety
+///
+/// AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn palette_avx2(uq: &[u16; 8], pal: &mut Halves) {
+    let lanes = palette_lanes(_mm_loadu_si128(uq.as_ptr() as *const __m128i));
+    for (v, dst) in lanes.into_iter().zip(pal) {
+        _mm256_storeu_si256(
+            dst.as_mut_ptr() as *mut __m256i,
+            _mm256_permute4x64_epi64(v, 0xD8),
+        );
+    }
+}
+
 #[cfg(test)]
 mod oracle {
     use super::super::bc6h;
@@ -176,6 +241,22 @@ mod oracle {
                 })
             });
             check(&px);
+        }
+    }
+
+    /// Every ordered pair of quantized endpoints, three pairs per call.
+    #[test]
+    fn palette_matches_scalar() {
+        if !avx2() {
+            return;
+        }
+        for n in (0..1i32 << 20).step_by(3) {
+            let qw = [n, n + 1, n + 2].map(|v| v & 1023);
+            let qx = [n, n + 1, n + 2].map(|v| (v >> 10) & 1023);
+            let mut got: Halves = [[0; 16]; 3];
+            // SAFETY: AVX2 checked above.
+            unsafe { palette_avx2(&bc6h::unquantize_pair(qw, qx), &mut got) };
+            assert_eq!(got, bc6h::palette_scalar(qw, qx), "{qw:?} {qx:?}");
         }
     }
 }

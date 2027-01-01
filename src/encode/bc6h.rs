@@ -13,7 +13,7 @@
 
 use crate::error::Error;
 
-const W4: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+pub(super) const W4: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// f32 -> half bits, clamped for UF16: negatives/NaN -> 0, +inf/overflow ->
 /// 65504 (max finite half).
@@ -77,22 +77,39 @@ fn quantize10_for_half(target_half: i32) -> i32 {
     }
 }
 
-/// 16-entry joint RGB palette in half-bits for a quantized endpoint pair.
-fn palette(qw: [i32; 3], qx: [i32; 3]) -> [[i32; 3]; 16] {
-    let uw = [
-        unquantize10(qw[0]),
-        unquantize10(qw[1]),
-        unquantize10(qw[2]),
-    ];
-    let ux = [
-        unquantize10(qx[0]),
-        unquantize10(qx[1]),
-        unquantize10(qx[2]),
-    ];
-    let mut pal = [[0i32; 3]; 16];
-    for (k, &w) in W4.iter().enumerate() {
-        for c in 0..3 {
-            pal[k][c] = half_from_interp((uw[c] * (64 - w) + ux[c] * w + 32) >> 6);
+/// Unquantized endpoints as `[qw r, g, b, 0, qx r, g, b, 0]`.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[inline]
+pub(super) fn unquantize_pair(qw: [i32; 3], qx: [i32; 3]) -> [u16; 8] {
+    let u = |q: i32| unquantize10(q) as u16;
+    let (w, x) = (qw.map(u), qx.map(u));
+    [w[0], w[1], w[2], 0, x[0], x[1], x[2], 0]
+}
+
+/// 16-entry palette in half-bits for a quantized endpoint pair, planar like
+/// [`Halves`].
+fn palette(qw: [i32; 3], qx: [i32; 3]) -> Halves {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::encode::blocks::simd_avx2() {
+        let mut pal: Halves = [[0; 16]; 3];
+        // SAFETY: guarded by the runtime check above.
+        unsafe { super::bc6h_simd::palette_avx2(&unquantize_pair(qw, qx), &mut pal) };
+        return pal;
+    }
+    palette_scalar(qw, qx)
+}
+
+/// Scalar twin and oracle for the AVX2 palette. Out of line for the same
+/// reason as [`fit_scalar`].
+#[cold]
+#[inline(never)]
+pub(super) fn palette_scalar(qw: [i32; 3], qx: [i32; 3]) -> Halves {
+    let uw = qw.map(unquantize10);
+    let ux = qx.map(unquantize10);
+    let mut pal: Halves = [[0; 16]; 3];
+    for c in 0..3 {
+        for (k, &w) in W4.iter().enumerate() {
+            pal[c][k] = half_from_interp((uw[c] * (64 - w) + ux[c] * w + 32) >> 6) as i16;
         }
     }
     pal
@@ -103,7 +120,7 @@ fn palette(qw: [i32; 3], qx: [i32; 3]) -> [[i32; 3]; 16] {
 pub(super) type Halves = [[i16; 16]; 3];
 
 /// Fit indices for one palette; returns (indices, SSE in half-bits domain).
-fn fit(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
+fn fit(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if crate::encode::blocks::simd_avx2() {
         // SAFETY: guarded by the runtime check above.
@@ -119,16 +136,16 @@ fn fit(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
 /// does run.
 #[cold]
 #[inline(never)]
-fn fit_scalar(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
+fn fit_scalar(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     let mut idx = [0u8; 16];
     let mut err = 0i64;
     for (i, best) in idx.iter_mut().enumerate() {
         let mut bi = 0u8;
         let mut be = i64::MAX;
-        for (k, p) in pal.iter().enumerate() {
+        for k in 0..16 {
             let mut e = 0i64;
             for c in 0..3 {
-                let d = (p[c] - halves[c][i] as i32) as i64;
+                let d = (pal[c][k] as i32 - halves[c][i] as i32) as i64;
                 e += d * d;
             }
             if e < be {
@@ -160,7 +177,7 @@ fn fit_scalar(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
 /// and `cmpgt(best, cur)` on biased values is exactly `cur < best` unsigned.
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn fit_avx2(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
+unsafe fn fit_avx2(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     use std::arch::x86_64::*;
 
     let ld = |c: usize, h: usize| {
@@ -179,10 +196,10 @@ unsafe fn fit_avx2(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
     let mut idx0 = _mm256_setzero_si256();
     let mut idx1 = _mm256_setzero_si256();
 
-    for (k, p) in pal.iter().enumerate() {
-        let pr = _mm256_set1_epi32(p[0]);
-        let pg = _mm256_set1_epi32(p[1]);
-        let pb = _mm256_set1_epi32(p[2]);
+    for k in 0..16 {
+        let pr = _mm256_set1_epi32(pal[0][k] as i32);
+        let pg = _mm256_set1_epi32(pal[1][k] as i32);
+        let pb = _mm256_set1_epi32(pal[2][k] as i32);
         let kv = _mm256_set1_epi32(k as i32);
 
         let sq = |r: __m256i, g: __m256i, b: __m256i| {
@@ -287,7 +304,7 @@ mod fit_oracle {
                     }
                 }
             }
-            let halves = planar(&halves);
+            let (halves, pal) = (planar(&halves), planar(&pal));
             assert_eq!(fit(&halves, &pal), fit_scalar(&halves, &pal), "case {case}");
         }
     }
