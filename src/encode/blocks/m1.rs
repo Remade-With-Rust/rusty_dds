@@ -79,7 +79,7 @@ const P2: [[[u8; 4]; 4]; 64] = [
 /// Harvest-chosen shape shortlist (357k wins over the bc7 corpus): shape 2
 /// alone carries 83.2% of the total mode-1 gain and these eight carry 95%.
 /// Trying a fixed shortlist replaces the 64-shape ranking entirely.
-const SHORTLIST: [u8; 8] = [2, 10, 13, 16, 0, 23, 15, 14];
+pub(super) const SHORTLIST: [u8; 8] = [2, 10, 13, 16, 0, 23, 15, 14];
 
 /// Every shortlisted shape puts subset 1's anchor on the last pixel (checked at
 /// compile time in [`Members::new`]).
@@ -87,9 +87,9 @@ const ANCHOR1: usize = 15;
 
 /// One shape's member pixels per subset, ascending, with the member counts.
 /// Entries past the count are 0 and never read.
-struct Members {
-    idx: [[usize; 16]; 2],
-    n: [usize; 2],
+pub(super) struct Members {
+    pub(super) idx: [[usize; 16]; 2],
+    pub(super) n: [usize; 2],
     /// Three set bits per member at bit `3 * pixel`: XOR with it inverts the
     /// subset's indices (`7 - i`) in a packed 48-bit index word.
     flip: [u64; 2],
@@ -118,12 +118,14 @@ impl Members {
 }
 
 /// [`Members`] of each [`SHORTLIST`] shape, in shortlist order.
-static MEMBERS: [Members; 8] = {
+pub(super) static MEMBERS: [Members; 8] = member_table();
+
+pub(super) const fn member_table() -> [Members; 8] {
     const fn m(k: usize) -> Members {
         Members::new(SHORTLIST[k])
     }
     [m(0), m(1), m(2), m(3), m(4), m(5), m(6), m(7)]
-};
+}
 
 /// A fitted shape before its anchor fix-up and packing.
 struct Fit {
@@ -143,49 +145,17 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
     // biggest winners (startscreen +13.5 dB) are GRADIENT blocks where a
     // spatial split lets two shorter LINES fit; point-cluster bounds are
     // blind to that structure and killed 100% of those gains.
-    // Channel totals alongside `sq`, in the same pass. They make the per-
-    // partition accumulation half the work: subset 0's sum is the total minus
-    // subset 1's, and its count is `16 - cnt1`, so only one subset is walked.
-    let mut sq = 0i64;
-    let mut tot = [0u32; 3];
-    for p in pixels {
-        for c in 0..3 {
-            let v = p[c] as u32;
-            sq += (v as i64) * (v as i64);
-            tot[c] += v;
-        }
-    }
+    //
+    // Promise gate: the 2-cluster bound must project a >=2x reduction —
+    // a marginal promise never survives quantization + 3-bit indices.
+    let (bounds, mut open) = shape_bounds(pixels, err_limit);
     let mut best: Option<Fit> = None;
     let mut best_err = err_limit;
-    for (k, &part) in SHORTLIST.iter().enumerate() {
-        let tbl = &P2[part as usize];
-        // Subset 1 only, branchlessly: the table entry is already 0 or 1, so it
-        // doubles as the mask. Subset 0 is derived, not accumulated.
-        let mut s1 = [0u32; 3];
-        let mut c1 = 0u32;
-        for (i, p) in pixels.iter().enumerate() {
-            let m = (tbl[i / 4][i % 4] & 0x7F) as u32;
-            for c in 0..3 {
-                s1[c] += p[c] as u32 * m;
-            }
-            c1 += m;
-        }
-        let c0 = 16 - c1;
-        // 32-bit division, not 64-bit. A channel sum is at most 16 * 255 = 4080
-        // and its square at most 16 646 400, comfortably inside `u32`, and every
-        // value here is non-negative — so truncation is identical to the `i64`
-        // form this replaces, at a fraction of the divider's cost. Both counts
-        // are non-zero because every BC7 partition uses both subsets.
-        let mut term = 0i64;
-        for c in 0..3 {
-            let a1 = s1[c];
-            let a0 = tot[c] - a1;
-            term += (a0 * a0 / c0) as i64 + (a1 * a1 / c1) as i64;
-        }
-        // Promise gate: the 2-cluster bound must project a >=2x reduction —
-        // a marginal promise never survives quantization + 3-bit indices.
-        let est = sq - term;
-        if est * 2 >= best_err {
+    while open != 0 {
+        let k = open.trailing_zeros() as usize & 7;
+        open &= open - 1;
+        // `open` was taken against the entry limit; a hit since may be tighter.
+        if bounds[k] as i64 * 2 >= best_err {
             continue;
         }
         if let Some(fit) = fit_partition(pixels, k, best_err) {
@@ -197,6 +167,61 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
     }
     // Only the last improving shape is ever emitted, so only it is packed.
     best.map(|fit| (pack(&fit), fit.err))
+}
+
+/// The 2-cluster bound (SSE to the subset means) of every shortlisted shape,
+/// and a mask of the shapes whose doubled bound is under `err_limit`.
+#[inline]
+fn shape_bounds(pixels: &[[u8; 4]; 16], err_limit: i64) -> ([i32; 8], u32) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if super::simd::has_avx2() {
+        // A bound is at most 16 * 3 * 255^2, so a clamped limit decides alike.
+        let limit = err_limit.clamp(0, i32::MAX as i64) as i32;
+        return super::simd::m1::shape_bounds_avx2(pixels, limit);
+    }
+    shape_bounds_scalar(pixels, err_limit)
+}
+
+pub(super) fn shape_bounds_scalar(pixels: &[[u8; 4]; 16], err_limit: i64) -> ([i32; 8], u32) {
+    // Channel totals alongside `sq`, in the same pass. They make the per-
+    // partition accumulation half the work: subset 0's sum is the total minus
+    // subset 1's, so only one subset is walked.
+    let mut sq = 0i32;
+    let mut tot = [0u32; 3];
+    for p in pixels {
+        for c in 0..3 {
+            let v = p[c] as u32;
+            sq += (v * v) as i32;
+            tot[c] += v;
+        }
+    }
+    let mut bounds = [0i32; 8];
+    let mut open = 0u32;
+    for (k, &part) in SHORTLIST.iter().enumerate() {
+        let tbl = &P2[part as usize];
+        // Subset 1 only, branchlessly: the table entry is already 0 or 1, so it
+        // doubles as the mask. Subset 0 is derived, not accumulated.
+        let mut s1 = [0u32; 3];
+        for (i, p) in pixels.iter().enumerate() {
+            let m = (tbl[i / 4][i % 4] & 0x7F) as u32;
+            for c in 0..3 {
+                s1[c] += p[c] as u32 * m;
+            }
+        }
+        let [c0, c1] = MEMBERS[k].n.map(|n| n as u32);
+        // A channel sum is at most 16 * 255 = 4080 and its square at most
+        // 16 646 400, and both counts are non-zero because every BC7 partition
+        // uses both subsets.
+        let mut term = 0u32;
+        for c in 0..3 {
+            let a1 = s1[c];
+            let a0 = tot[c] - a1;
+            term += a0 * a0 / c0 + a1 * a1 / c1;
+        }
+        bounds[k] = sq - term as i32;
+        open |= ((bounds[k] as i64 * 2 < err_limit) as u32) << k;
+    }
+    (bounds, open)
 }
 
 /// `k` is a [`SHORTLIST`] position.
