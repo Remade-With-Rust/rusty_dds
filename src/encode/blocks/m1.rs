@@ -128,16 +128,17 @@ pub(super) const fn member_table() -> [Members; 8] {
 }
 
 /// A fitted shape before its anchor fix-up and packing.
-struct Fit {
+#[derive(Debug, PartialEq)]
+pub(super) struct Fit {
     /// [`SHORTLIST`] position.
-    k: usize,
+    pub(super) k: usize,
     /// Dequantised endpoints `[s0e0, s0e1, s1e0, s1e1]`. Dequantising gives
     /// `q << 2 | p << 1 | q >> 5`, so these carry the codes and the p-bits.
     /// Byte 3 is unused and 0.
-    ends: [[u8; 4]; 4],
+    pub(super) ends: [[u8; 4]; 4],
     /// Three-bit index per pixel, in pixel order.
-    idx: [u8; 16],
-    err: i64,
+    pub(super) idx: [u8; 16],
+    pub(super) err: i64,
 }
 
 pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([u8; 16], i64)> {
@@ -158,7 +159,7 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
         if bounds[k] as i64 * 2 >= best_err {
             continue;
         }
-        if let Some(fit) = fit_partition(pixels, k, best_err) {
+        if let Some(fit) = fit_shape(pixels, k, best_err) {
             if fit.err < best_err {
                 best_err = fit.err;
                 best = Some(fit);
@@ -224,8 +225,58 @@ pub(super) fn shape_bounds_scalar(pixels: &[[u8; 4]; 16], err_limit: i64) -> ([i
     (bounds, open)
 }
 
+/// Fit both subsets of shape `k`; `None` unless the error is under `err_limit`.
+#[inline]
+fn fit_shape(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if super::simd::has_avx2() {
+        // Block errors stay far below `i32::MAX`.
+        let limit = err_limit.clamp(0, i32::MAX as i64) as i32;
+        return super::simd::m1::fit_shape_avx2(pixels, k, seed_ends(pixels, k), limit);
+    }
+    fit_partition(pixels, k, err_limit)
+}
+
+/// Seed endpoints of both subsets, `[s0max, s0min, s1max, s1min]` by luminance,
+/// the lowest pixel winning ties. Byte 3 is 0.
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(super) fn seed_ends(pixels: &[[u8; 4]; 16], k: usize) -> [[u8; 4]; 4] {
+    let m = &MEMBERS[k & 7];
+    let mut out = [[0u8; 4]; 4];
+    for s in 0..2 {
+        let (e0, e1) = luma_extrema(pixels, &m.idx[s][..m.n[s].min(16)]);
+        out[2 * s] = [e0[0], e0[1], e0[2], 0];
+        out[2 * s + 1] = [e1[0], e1[1], e1[2], 0];
+    }
+    out
+}
+
+/// Luminance extrema `(max, min)` over the listed pixels, first one on ties.
+fn luma_extrema(pixels: &[[u8; 4]; 16], idxs: &[usize]) -> ([u8; 3], [u8; 3]) {
+    let mut min_l = i32::MAX;
+    let mut max_l = i32::MIN;
+    let mut e0 = [0u8; 3];
+    let mut e1 = [0u8; 3];
+    for &i in idxs {
+        // Member lists hold pixel indices, so `& 15` is a no-op that makes
+        // the range provable. Same everywhere `i` indexes a block array.
+        debug_assert!(i < 16);
+        let p = pixels[i & 15];
+        let l = p[0] as i32 * 2 + p[1] as i32 * 3 + p[2] as i32;
+        if l > max_l {
+            max_l = l;
+            e0 = [p[0], p[1], p[2]];
+        }
+        if l < min_l {
+            min_l = l;
+            e1 = [p[0], p[1], p[2]];
+        }
+    }
+    (e0, e1)
+}
+
 /// `k` is a [`SHORTLIST`] position.
-fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
+pub(super) fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
     let members = &MEMBERS[k & 7];
 
     let mut ends = [[0u8; 4]; 4];
@@ -237,26 +288,7 @@ fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit
         // clamp is a no-op — and it is what lets every `idxs[..n]` below drop
         // its slice bounds check.
         let (idxs, n) = (&members.idx[s], members.n[s].min(16));
-        // seed endpoints: luminance extrema over the subset
-        let mut min_l = i32::MAX;
-        let mut max_l = i32::MIN;
-        let mut e0 = [0u8; 3];
-        let mut e1 = [0u8; 3];
-        for &i in idxs.iter().take(n) {
-            // Member lists hold pixel indices, so `& 15` is a no-op that makes
-            // the range provable. Same everywhere `i` indexes a block array.
-            debug_assert!(i < 16);
-            let p = pixels[i & 15];
-            let l = p[0] as i32 * 2 + p[1] as i32 * 3 + p[2] as i32;
-            if l > max_l {
-                max_l = l;
-                e0 = [p[0], p[1], p[2]];
-            }
-            if l < min_l {
-                min_l = l;
-                e1 = [p[0], p[1], p[2]];
-            }
-        }
+        let (e0, e1) = luma_extrema(pixels, &idxs[..n]);
         // Abort budget: whatever the other subset hasn't spent yet.
         let budget = (err_limit - total_err).clamp(0, i32::MAX as i64) as i32;
         let (be, bidx, berr) = fit_subset(pixels, &idxs[..n], e0, e1, budget);
@@ -351,7 +383,7 @@ fn fit_subset(
     (best_ends, best_idx, best_err)
 }
 
-fn ls_endpoints(
+pub(super) fn ls_endpoints(
     pixels: &[[u8; 4]; 16],
     idxs: &[usize],
     indices: &[u8; 16],

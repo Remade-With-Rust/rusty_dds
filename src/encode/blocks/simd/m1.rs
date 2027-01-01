@@ -2,7 +2,7 @@
 //! oracle. All integer arithmetic here is exact, so results are identical.
 #![cfg(target_arch = "x86_64")]
 
-use super::super::m1::{member_table, Members};
+use super::super::m1::{ls_endpoints, member_table, Fit, Members, MEMBERS};
 use super::has_avx2;
 use std::arch::x86_64::*;
 
@@ -142,6 +142,405 @@ unsafe fn shape_bounds_avx2_impl(pixels: &[[u8; 4]; 16], limit: i32) -> ([i32; 8
     (out, _mm256_movemask_ps(_mm256_castsi256_ps(open)) as u32)
 }
 
+/// One shape's pixel order inside [`fit_shape_avx2_impl`]. Subset sizes are all
+/// multiples of four, so the block splits into four registers of four pixels
+/// (`r0..r3`) that each belong to one subset: subset 0 fills the first ones.
+struct Order {
+    /// Lane sources: `r0 r1` takes pixel `lo[x]`, or `8 + hi[x]` where `swap[x]`
+    /// is set, and `r2 r3` takes the other of the two.
+    lo: [i32; 8],
+    hi: [i32; 8],
+    swap: [i32; 8],
+    /// Pixel -> byte of the packed index vector built by `index_bytes`.
+    place: [u8; 16],
+}
+
+impl Order {
+    const fn new(m: &Members) -> Self {
+        let n0 = m.n[0];
+        assert!(n0 % 4 == 0 && n0 >= 4 && n0 <= 12);
+        let mut sub = [0usize; 16];
+        let mut j = 0;
+        while j < m.n[1] {
+            sub[m.idx[1][j]] = 1;
+            j += 1;
+        }
+        // Next pixel of `sub == want` in `from..from + 8`, or 8 when used up.
+        const fn take(sub: &[usize; 16], used: &[bool; 16], from: usize, want: usize) -> usize {
+            let mut i = 0;
+            while i < 8 {
+                if !used[from + i] && sub[from + i] == want {
+                    return i;
+                }
+                i += 1;
+            }
+            8
+        }
+        let mut o = Order {
+            lo: [0; 8],
+            hi: [0; 8],
+            swap: [0; 8],
+            place: [0; 16],
+        };
+        let mut used = [false; 16];
+        let mut x = 0;
+        while x < 8 {
+            // Subsets wanted by lane `x` of `r0 r1` and of `r2 r3`.
+            let a = (x / 4 >= n0 / 4) as usize;
+            let b = (2 + x / 4 >= n0 / 4) as usize;
+            let (mut l, mut h) = (take(&sub, &used, 0, a), take(&sub, &used, 8, b));
+            let mut out = [l, 8 + h];
+            if l == 8 || h == 8 {
+                l = take(&sub, &used, 0, b);
+                h = take(&sub, &used, 8, a);
+                out = [8 + h, l];
+                o.swap[x] = -1;
+            }
+            assert!(l < 8 && h < 8);
+            used[l] = true;
+            used[8 + h] = true;
+            o.lo[x] = l as i32;
+            o.hi[x] = h as i32;
+            let mut half = 0;
+            while half < 2 {
+                // `hadd` and the packs put pixels 0, 1 of every register in the
+                // low eight bytes and pixels 2, 3 in the high ones.
+                let (r, p) = (2 * half + x / 4, x % 4);
+                assert!(sub[out[half]] == (r >= n0 / 4) as usize);
+                o.place[out[half]] = (p / 2 * 8 + 2 * r + p % 2) as u8;
+                half += 1;
+            }
+            x += 1;
+        }
+        o
+    }
+}
+
+static ORDER: [Order; 8] = {
+    const M: [Members; 8] = member_table();
+    const fn o(k: usize) -> Order {
+        Order::new(&M[k])
+    }
+    [o(0), o(1), o(2), o(3), o(4), o(5), o(6), o(7)]
+};
+
+/// Twin of `fit_partition`: both subsets of shape `k` fitted together, from the
+/// seed endpoints `[s0e0, s0e1, s1e0, s1e1]` (byte 3 must be 0).
+pub(in super::super) fn fit_shape_avx2(
+    pixels: &[[u8; 4]; 16],
+    k: usize,
+    seeds: [[u8; 4]; 4],
+    err_limit: i32,
+) -> Option<Fit> {
+    debug_assert!(has_avx2());
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above).
+    unsafe {
+        match MEMBERS[k & 7].n[0] {
+            4 => fit_shape_avx2_impl::<1>(pixels, k & 7, seeds, err_limit),
+            8 => fit_shape_avx2_impl::<2>(pixels, k & 7, seeds, err_limit),
+            _ => fit_shape_avx2_impl::<3>(pixels, k & 7, seeds, err_limit),
+        }
+    }
+}
+
+/// Per-register totals `[r0, r1, r2, r3]` from per-pixel dwords in `hadd` order.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn reg_sums(lo: __m256i, hi: __m256i) -> __m128i {
+    let h = _mm256_hadd_epi32(lo, hi);
+    _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h))
+}
+
+/// Replace each register's total by its subset's. The first `R0` registers are
+/// subset 0, so lane 0 always ends up as subset 0 and lane 3 as subset 1.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn subset_sums<const R0: usize>(v: __m128i) -> __m128i {
+    if R0 == 2 {
+        _mm_shuffle_epi32::<0b01_01_00_00>(_mm_hadd_epi32(v, v))
+    } else {
+        let zero = _mm_setzero_si128();
+        // The single register stays as it is; the other three are added up.
+        let three = if R0 == 1 {
+            _mm_blend_epi32::<0b0001>(v, zero)
+        } else {
+            _mm_blend_epi32::<0b1000>(v, zero)
+        };
+        let t = _mm_hadd_epi32(three, three);
+        let t = _mm_hadd_epi32(t, t);
+        if R0 == 1 {
+            _mm_blend_epi32::<0b0001>(t, v)
+        } else {
+            _mm_blend_epi32::<0b1000>(t, v)
+        }
+    }
+}
+
+/// A candidate for both subsets, or the best of several per subset.
+#[derive(Clone, Copy)]
+struct Cand {
+    /// Dequantised endpoints as words: `[e0, e1]` of subset 0, then subset 1.
+    ends: __m256i,
+    /// Per-pixel `8 * (relative error) + index`, `hadd` order, `r0 r1`/`r2 r3`.
+    lo: __m256i,
+    hi: __m256i,
+    /// Subset totals per register, see [`subset_sums`].
+    err: __m128i,
+}
+
+impl Cand {
+    /// Keep the strictly better candidate, subset by subset.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn min(self, new: Cand) -> Cand {
+        let m = _mm256_castsi128_si256(_mm_cmpgt_epi32(self.err, new.err));
+        let pick = |a: __m256i, b: __m256i, lanes: __m256i| {
+            _mm256_blendv_epi8(a, b, _mm256_permutevar8x32_epi32(m, lanes))
+        };
+        Cand {
+            ends: pick(
+                self.ends,
+                new.ends,
+                _mm256_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3),
+            ),
+            lo: pick(self.lo, new.lo, _mm256_setr_epi32(0, 0, 1, 1, 0, 0, 1, 1)),
+            hi: pick(self.hi, new.hi, _mm256_setr_epi32(2, 2, 3, 3, 2, 2, 3, 3)),
+            err: _mm_min_epi32(self.err, new.err),
+        }
+    }
+
+    /// The sixteen indices, as bytes in `hadd` order.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn index_bytes(&self) -> __m128i {
+        let tag = _mm256_set1_epi32(7);
+        let w = _mm256_packs_epi32(
+            _mm256_and_si256(self.lo, tag),
+            _mm256_and_si256(self.hi, tag),
+        );
+        _mm_packs_epi16(_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w))
+    }
+}
+
+/// The block in [`Order`], ready for the index fit.
+#[derive(Clone, Copy)]
+struct Prepared {
+    /// `[-16 * (c - 128) for r, g, b, 8]` per pixel, registers `r0..r3`.
+    px: [__m256i; 4],
+    /// Per register, what [`fit_ends`] leaves out of its relative errors.
+    rest: __m128i,
+}
+
+/// Quantize the endpoint words `e` under p-bit `P` in both subsets and find
+/// every pixel's nearest palette entry.
+///
+/// Around 128, with `p' = p - 128` and `q' = q - 128`, the squared distance is
+/// `|p'|^2 - 2 p'.q' + |q'|^2`. The first term does not depend on the entry, so
+/// it is left out of the comparison and added to the total. The palette's fourth
+/// word holds `|q'|^2 - 25536`, which fits i16 as `|q'|^2 <= 49152`, and the
+/// pixel's holds 8: one `madd` pair then gives `8 * (error - |p'|^2 - 25536)`,
+/// whose three free bits carry the index. The minimum is therefore the lowest
+/// index among the nearest entries, as in the scalar scan.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fit_ends<const P: i16, const R0: usize>(pre: &Prepared, e: __m256i) -> Cand {
+    // `quantize6p` then `unquant6p`: with `s = t + 1 - (t >> 7)` the code is
+    // `s >> 2`, and dequantising sets bit 0 from its top bit, `s >> 7`.
+    let d = 2 * P;
+    let pbit = _mm256_setr_epi16(d, d, d, 0, d, d, d, 0, d, d, d, 0, d, d, d, 0);
+    let code = _mm256_setr_epi16(
+        0xFC, 0xFC, 0xFC, 0, 0xFC, 0xFC, 0xFC, 0, 0xFC, 0xFC, 0xFC, 0, 0xFC, 0xFC, 0xFC, 0,
+    );
+    let t = if P == 0 {
+        e
+    } else {
+        _mm256_subs_epu16(e, pbit)
+    };
+    let s = _mm256_sub_epi16(t, _mm256_cmpgt_epi16(_mm256_set1_epi16(128), t));
+    let ends = _mm256_or_si256(_mm256_and_si256(s, code), _mm256_srli_epi16::<7>(s));
+    let ends = if P == 0 {
+        ends
+    } else {
+        _mm256_or_si256(ends, pbit)
+    };
+
+    // `(64 * e0 + w * (e1 - e0) + 32) >> 6`, less 128. The fourth word is 200,
+    // whose square is 40000 = 65536 - 25536: the offset `|q'|^2` needs, mod 2^16.
+    let e0 = _mm256_unpacklo_epi64(ends, ends);
+    let delta = _mm256_sub_epi16(_mm256_unpackhi_epi64(ends, ends), e0);
+    let (b, f) = (32 - 128 * 64, 200 * 64);
+    let bias = _mm256_setr_epi16(b, b, b, f, b, b, b, f, b, b, b, f, b, b, b, f);
+    let base = _mm256_add_epi16(_mm256_slli_epi16::<6>(e0), bias);
+    // Entries `j` and `j + 1`, subset 0 in the low half and subset 1 above.
+    let entries = |w0: i16, w1: i16| {
+        let w = _mm256_setr_epi16(
+            w0, w0, w0, w0, w1, w1, w1, w1, w0, w0, w0, w0, w1, w1, w1, w1,
+        );
+        let q = _mm256_srai_epi16::<6>(_mm256_add_epi16(base, _mm256_mullo_epi16(delta, w)));
+        let m = _mm256_madd_epi16(q, q);
+        let sum = _mm256_add_epi16(_mm256_slli_epi64::<48>(m), _mm256_slli_epi32::<16>(m));
+        _mm256_blend_epi16::<0b1000_1000>(q, sum)
+    };
+    let max = _mm256_set1_epi32(i32::MAX);
+    let (mut lo, mut hi) = (max, max);
+    let [p0, p1, p2, p3] = pre.px;
+    macro_rules! step {
+        ($q:expr, $j:literal, $q0:literal, $q1:literal) => {{
+            let s0 = _mm256_permute4x64_epi64::<$q0>($q);
+            let s1 = _mm256_permute4x64_epi64::<$q1>($q);
+            let tag = _mm256_set1_epi32($j);
+            let a = _mm256_hadd_epi32(
+                _mm256_madd_epi16(p0, s0),
+                _mm256_madd_epi16(p1, if R0 > 1 { s0 } else { s1 }),
+            );
+            let b = _mm256_hadd_epi32(
+                _mm256_madd_epi16(p2, if R0 > 2 { s0 } else { s1 }),
+                _mm256_madd_epi16(p3, s1),
+            );
+            lo = _mm256_min_epi32(lo, _mm256_add_epi32(a, tag));
+            hi = _mm256_min_epi32(hi, _mm256_add_epi32(b, tag));
+        }};
+    }
+    macro_rules! two {
+        ($j0:literal, $j1:literal, $w0:literal, $w1:literal) => {{
+            let q = entries($w0, $w1);
+            step!(q, $j0, 0x00, 0xAA);
+            step!(q, $j1, 0x55, 0xFF);
+        }};
+    }
+    // The weights are `W3`.
+    two!(0, 1, 0, 9);
+    two!(2, 3, 18, 27);
+    two!(4, 5, 37, 46);
+    two!(6, 7, 55, 64);
+
+    // The shift drops the index exactly: the rest is a multiple of 8.
+    let err = reg_sums(_mm256_srai_epi32::<3>(lo), _mm256_srai_epi32::<3>(hi));
+    Cand {
+        ends,
+        lo,
+        hi,
+        err: subset_sums::<R0>(_mm_add_epi32(err, pre.rest)),
+    }
+}
+
+/// `R0` is subset 0's size in registers of four pixels.
+///
+/// The scalar fit abandons a candidate once its prefix reaches the budget. Errors
+/// only grow, so testing the finished totals, in the scalar order, decides alike.
+#[target_feature(enable = "avx2")]
+unsafe fn fit_shape_avx2_impl<const R0: usize>(
+    pixels: &[[u8; 4]; 16],
+    k: usize,
+    seeds: [[u8; 4]; 4],
+    err_limit: i32,
+) -> Option<Fit> {
+    let src = pixels.as_ptr() as *const __m256i;
+    let order = &ORDER[k];
+    let load = |v: &[i32; 8]| _mm256_loadu_si256(v.as_ptr() as *const __m256i);
+    let l = _mm256_permutevar8x32_epi32(_mm256_loadu_si256(src), load(&order.lo));
+    let h = _mm256_permutevar8x32_epi32(_mm256_loadu_si256(src.add(1)), load(&order.hi));
+    let swap = load(&order.swap);
+    let r01 = _mm256_blendv_epi8(l, h, swap);
+    let r23 = _mm256_blendv_epi8(h, l, swap);
+
+    // Colour bytes to signed `c - 128`, alpha to 1 whatever it was.
+    let centre = |v: __m256i| {
+        let v = _mm256_or_si256(v, _mm256_set1_epi32(0xFF00_0000u32 as i32));
+        _mm256_xor_si256(v, _mm256_set1_epi32(0xFE80_8080u32 as i32))
+    };
+    let (c01, c23) = (centre(r01), centre(r23));
+    let w = [
+        _mm256_cvtepi8_epi16(_mm256_castsi256_si128(c01)),
+        _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(c01)),
+        _mm256_cvtepi8_epi16(_mm256_castsi256_si128(c23)),
+        _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(c23)),
+    ];
+    let sq = |v: __m256i| _mm256_madd_epi16(v, v);
+    // Four pixels of `|p'|^2 + 25536`; the squares above include alpha's 1.
+    let rest = _mm_add_epi32(
+        reg_sums(
+            _mm256_hadd_epi32(sq(w[0]), sq(w[1])),
+            _mm256_hadd_epi32(sq(w[2]), sq(w[3])),
+        ),
+        _mm_set1_epi32(4 * (25536 - 1)),
+    );
+    let scale = _mm256_setr_epi16(
+        -16, -16, -16, 8, -16, -16, -16, 8, -16, -16, -16, 8, -16, -16, -16, 8,
+    );
+    let sc = |v: __m256i| _mm256_mullo_epi16(v, scale);
+    let pre = Prepared {
+        px: [sc(w[0]), sc(w[1]), sc(w[2]), sc(w[3])],
+        rest,
+    };
+
+    let words =
+        |v: &[[u8; 4]; 4]| _mm256_cvtepu8_epi16(_mm_loadu_si128(v.as_ptr() as *const __m128i));
+    let e = words(&seeds);
+    let best = fit_ends::<0, R0>(&pre, e).min(fit_ends::<1, R0>(&pre, e));
+    let first0 = _mm_cvtsi128_si32(best.err);
+    let first1 = _mm_extract_epi32::<3>(best.err);
+    if first0 > err_limit || first1 > err_limit {
+        return None;
+    }
+    let pixel_order = |c: &Cand| {
+        let place = _mm_loadu_si128(order.place.as_ptr() as *const __m128i);
+        let mut out = [0u8; 16];
+        _mm_storeu_si128(
+            out.as_mut_ptr() as *mut __m128i,
+            _mm_shuffle_epi8(c.index_bytes(), place),
+        );
+        out
+    };
+
+    // One LS refit. A degenerate subset keeps its seeds: that repeats its own
+    // candidates, which are never strictly better.
+    let idx = pixel_order(&best);
+    let mut refit = seeds;
+    let mut any = false;
+    for s in 0..2 {
+        let m = &MEMBERS[k];
+        let members = &m.idx[s][..m.n[s].min(16)];
+        let mut mi = [0u8; 16];
+        for (v, &i) in mi.iter_mut().zip(members) {
+            *v = idx[i & 15];
+        }
+        if let Some((a, b)) = ls_endpoints(pixels, members, &mi) {
+            refit[2 * s] = [a[0], a[1], a[2], 0];
+            refit[2 * s + 1] = [b[0], b[1], b[2], 0];
+            any = true;
+        }
+    }
+    let best = if any {
+        let e = words(&refit);
+        best.min(fit_ends::<0, R0>(&pre, e))
+            .min(fit_ends::<1, R0>(&pre, e))
+    } else {
+        best
+    };
+
+    // Subset 1's first pass had to fit in what subset 0 finally left over.
+    let err0 = _mm_cvtsi128_si32(best.err);
+    let err = err0 + _mm_extract_epi32::<3>(best.err);
+    if first1 > err_limit - err0 || err >= err_limit {
+        return None;
+    }
+    let mut ends = [[0u8; 4]; 4];
+    _mm_storeu_si128(
+        ends.as_mut_ptr() as *mut __m128i,
+        _mm_packus_epi16(
+            _mm256_castsi256_si128(best.ends),
+            _mm256_extracti128_si256::<1>(best.ends),
+        ),
+    );
+    Some(Fit {
+        k,
+        ends,
+        idx: pixel_order(&best),
+        err: err as i64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::m1::*;
@@ -206,7 +605,7 @@ mod tests {
             return;
         }
         let mut next = rng(0x8c3f_19d2_77e0_4ab5);
-        let mut check = |px: &[[u8; 4]; 16], limit: i64| {
+        let check = |px: &[[u8; 4]; 16], limit: i64| {
             let slow = shape_bounds_scalar(px, limit);
             let fast = shape_bounds_avx2(px, limit.clamp(0, i32::MAX as i64) as i32);
             assert_eq!(fast, slow, "{px:?} limit {limit}");
@@ -222,6 +621,60 @@ mod tests {
             let b = b[case as usize % 8] as i64 * 2;
             check(&px, b);
             check(&px, b + 1);
+        }
+    }
+
+    fn fit_fast(px: &[[u8; 4]; 16], k: usize, limit: i64) -> Option<Fit> {
+        let limit = limit.clamp(0, i32::MAX as i64) as i32;
+        fit_shape_avx2(px, k, seed_ends(px, k), limit)
+    }
+
+    /// Whole fits against the scalar, with limits on both sides of every
+    /// decision the budget takes part in.
+    #[test]
+    fn fit_shape_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut next = rng(0x3d5a_c0f1_6b92_e847);
+        let mut hits = 0u32;
+        for case in 0..60_000u32 {
+            let px = block(case, &mut next);
+            let k = (next() >> 20) as usize % 8;
+            let full = fit_partition(&px, k, i64::MAX);
+            assert_eq!(fit_fast(&px, k, i64::MAX), full, "{px:?} shape {k}");
+            let e = full.map_or(0, |f| f.err);
+            for limit in [0, 1, e - 1, e, e + 1, e + e / 8, e + e / 2, 1024] {
+                let slow = fit_partition(&px, k, limit);
+                hits += slow.is_some() as u32;
+                assert_eq!(
+                    fit_fast(&px, k, limit),
+                    slow,
+                    "{px:?} shape {k} limit {limit}"
+                );
+            }
+        }
+        assert!(hits > 60_000, "only {hits} accepted fits");
+    }
+
+    /// Every pair of extreme endpoints: the palette and key ranges at their
+    /// limits, pixels at the corners of the cube.
+    #[test]
+    fn fit_shape_matches_scalar_at_extremes() {
+        if !has_avx2() {
+            return;
+        }
+        for bits in 0..4096u32 {
+            let corner = |b: u32| [0, 1, 2].map(|c| if b >> c & 1 == 1 { 255u8 } else { 0 });
+            let c = [0, 3, 6, 9].map(|s| corner(bits >> s & 7));
+            for k in 0..8 {
+                let mut px = [[255u8; 4]; 16];
+                for (i, p) in px.iter_mut().enumerate() {
+                    p[..3].copy_from_slice(&c[(i * 7 + i / 4) % 4]);
+                }
+                let slow = fit_partition(&px, k, i64::MAX);
+                assert_eq!(fit_fast(&px, k, i64::MAX), slow, "{px:?} shape {k}");
+            }
         }
     }
 }
