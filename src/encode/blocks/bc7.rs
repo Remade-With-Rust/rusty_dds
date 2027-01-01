@@ -909,8 +909,14 @@ pub(super) fn bc7_mode6_seeds_extra(
     let (mean, pair) = seeds_extra(pixels, far);
     push_seed(seeds, n, (mx, mean));
     push_seed(seeds, n, (mean, mn));
-    if let Some(pair) = pair {
-        push_seed(seeds, n, pair);
+    if let Some((pa, pb)) = pair {
+        // The farthest pair comes in scan order, so it is often a seed already
+        // tried with its ends exchanged. That fits the same palette backwards
+        // (`W6M` is symmetric), hence the same error, which cannot win under
+        // the caller's strict `<`.
+        if !seeds.iter().take(*n).any(|s| *s == (pb, pa)) {
+            push_seed(seeds, n, (pa, pb));
+        }
     }
 }
 
@@ -1498,6 +1504,25 @@ pub(super) fn quantize_7p(c: [u8; 4]) -> ([u8; 4], u8) {
 
 #[cfg(test)]
 mod qtab_tests {
+
+    /// Exchanging a seed's ends must leave the mode-6 error unchanged: this is
+    /// what lets `bc7_mode6_seeds_extra` drop a swapped pair.
+    #[test]
+    fn mode6_error_is_symmetric_in_the_seed() {
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..20_000u32 {
+            let px: [[u8; 4]; 16] = core::array::from_fn(|_| ((next() >> 16) as u32).to_le_bytes());
+            let (a, b) = (px[next() as usize % 16], px[next() as usize % 16]);
+            let fwd = super::mode6_base(&px, a, b).err;
+            assert_eq!(fwd, super::mode6_base(&px, b, a).err, "case {case}");
+        }
+    }
 
     /// The vectorised palette must equal the scalar build for **every** entry.
     ///
