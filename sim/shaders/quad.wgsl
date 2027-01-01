@@ -10,7 +10,7 @@ struct PushConstants {
     mvp: mat4x4<f32>,
 }
 
-var<push_constant> pc: PushConstants;
+var<immediate> pc: PushConstants;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,

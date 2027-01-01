@@ -84,10 +84,10 @@ fn compile_spirv() {
     let module = naga::front::wgsl::parse_str(&src)
         .unwrap_or_else(|e| panic!("WGSL parse failed: {}", e.emit_to_string(&src)));
 
-    // PUSH_CONSTANT is not in the default capability set; the MVP lives there.
+    // IMMEDIATES (push constants) is not in the default capability set; the MVP lives there.
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::PUSH_CONSTANT,
+        naga::valid::Capabilities::IMMEDIATES,
     );
     let info = validator
         .validate(&module)
