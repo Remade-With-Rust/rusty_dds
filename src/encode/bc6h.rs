@@ -67,7 +67,7 @@ fn half_from_interp(v: i32) -> i32 {
 /// 31805 (reachable from the least-squares refit only) give 0: that is this
 /// encoder's established output for them, and it is frozen.
 #[inline]
-fn quantize10_for_half(target_half: i32) -> i32 {
+pub(super) fn quantize10_for_half(target_half: i32) -> i32 {
     if target_half <= 23 || target_half > 31805 {
         0
     } else if target_half > 31720 {
@@ -87,22 +87,7 @@ pub(super) fn unquantize_pair(qw: [i32; 3], qx: [i32; 3]) -> [u16; 8] {
 }
 
 /// 16-entry palette in half-bits for a quantized endpoint pair, planar like
-/// [`Halves`].
-fn palette(qw: [i32; 3], qx: [i32; 3]) -> Halves {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::encode::blocks::simd_avx2() {
-        let mut pal: Halves = [[0; 16]; 3];
-        // SAFETY: guarded by the runtime check above.
-        unsafe { super::bc6h_simd::palette_avx2(&unquantize_pair(qw, qx), &mut pal) };
-        return pal;
-    }
-    palette_scalar(qw, qx)
-}
-
-/// Scalar twin and oracle for the AVX2 palette. Out of line for the same
-/// reason as [`fit_scalar`].
-#[cold]
-#[inline(never)]
+/// [`Halves`]. Scalar twin and oracle for the AVX2 palette.
 pub(super) fn palette_scalar(qw: [i32; 3], qx: [i32; 3]) -> Halves {
     let uw = qw.map(unquantize10);
     let ux = qx.map(unquantize10);
@@ -120,22 +105,7 @@ pub(super) fn palette_scalar(qw: [i32; 3], qx: [i32; 3]) -> Halves {
 pub(super) type Halves = [[i16; 16]; 3];
 
 /// Fit indices for one palette; returns (indices, SSE in half-bits domain).
-fn fit(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::encode::blocks::simd_avx2() {
-        // SAFETY: guarded by the runtime check above.
-        return unsafe { super::bc6h_simd::fit_avx2(halves, pal) };
-    }
-    fit_scalar(halves, pal)
-}
-
 /// Scalar twin and oracle for the AVX2 fit.
-/// Kept OUT of line: this is the fallback arm of an AVX2 dispatch, so on
-/// any machine that has AVX2 it is never executed — but inlined at the
-/// dispatch it lands in the hot body and interleaves with the code that
-/// does run.
-#[cold]
-#[inline(never)]
 pub(super) fn fit_scalar(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     let mut idx = [0u8; 16];
     let mut err = 0i64;
@@ -161,7 +131,16 @@ pub(super) fn fit_scalar(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
 
 #[cfg(test)]
 mod fit_oracle {
-    use super::{fit, fit_scalar, Halves};
+    use super::{fit_scalar, Halves};
+
+    fn fit(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        if crate::encode::blocks::simd_avx2() {
+            // SAFETY: guarded by the runtime check above.
+            return unsafe { crate::encode::bc6h_simd::fit_avx2(halves, pal) };
+        }
+        fit_scalar(halves, pal)
+    }
 
     fn planar(px: &[[i32; 3]; 16]) -> Halves {
         std::array::from_fn(|c| std::array::from_fn(|i| px[i][c] as i16))
@@ -232,8 +211,8 @@ fn try_pair(
     mut qw: [i32; 3],
     mut qx: [i32; 3],
 ) -> ([i32; 3], [i32; 3], [u8; 16], i64) {
-    let pal = palette(qw, qx);
-    let (mut idx, err) = fit(halves, &pal);
+    let pal = palette_scalar(qw, qx);
+    let (mut idx, err) = fit_scalar(halves, &pal);
     // Anchor: pixel 0's index has 3 bits (MSB implicitly 0). W4 symmetry:
     // W4[15-i] == 64 - W4[i], so swap + invert reconstructs identically.
     if idx[0] > 7 {
@@ -245,22 +224,8 @@ fn try_pair(
     (qw, qx, idx, err)
 }
 
-/// Half bits of a block, and the (max, min) of each channel.
-fn to_halves(pixels: &[[f32; 4]; 16]) -> (Halves, [i32; 3], [i32; 3]) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::encode::blocks::simd_avx2() {
-        let mut halves: Halves = [[0; 16]; 3];
-        // SAFETY: guarded by the runtime check above.
-        let (hi, lo) = unsafe { super::bc6h_simd::halves_avx2(pixels, &mut halves) };
-        return (halves, hi, lo);
-    }
-    to_halves_scalar(pixels)
-}
-
-/// Scalar twin and oracle for the AVX2 conversion. Out of line for the same
-/// reason as [`fit_scalar`].
-#[cold]
-#[inline(never)]
+/// Half bits of a block, and the (max, min) of each channel. Scalar twin and
+/// oracle for the AVX2 conversion.
 pub(super) fn to_halves_scalar(pixels: &[[f32; 4]; 16]) -> (Halves, [i32; 3], [i32; 3]) {
     let mut halves: Halves = [[0; 16]; 3];
     let mut lo = [i32::MAX; 3];
@@ -277,9 +242,9 @@ pub(super) fn to_halves_scalar(pixels: &[[f32; 4]; 16]) -> (Halves, [i32; 3], [i
 }
 
 /// Encode one 4x4 block of RGBA f32 (alpha ignored) to a mode-11 BC6H_UF16
-/// block.
+/// block. The path without AVX2; `bc6h_simd` holds its vector twin.
 pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
-    let (halves, hi, lo) = to_halves(pixels);
+    let (halves, hi, lo) = to_halves_scalar(pixels);
 
     // One colour: both endpoints quantize alike, so all sixteen palette entries
     // are equal, every index is 0, and the refit's determinant is 0.
@@ -296,7 +261,7 @@ pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
         lo.map(quantize10_for_half),
     );
     if err > 0 {
-        if let Some((r0, r1)) = ls_endpoints(&halves, &idx) {
+        if let Some((r0, r1)) = ls_endpoints_scalar(&halves, &idx) {
             let r0 = r0.map(quantize10_for_half);
             let r1 = r1.map(quantize10_for_half);
             // The same pair, in either order, spans the same sixteen colours
@@ -316,7 +281,7 @@ pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
 /// Pack: 5 mode bits (0b00011 LSB-first), 6x10-bit endpoints, 63 index bits
 /// (pixel 0 gets 3).
 #[inline]
-fn pack_block(qw: [i32; 3], qx: [i32; 3], idx: &[u8; 16], out: &mut [u8]) {
+pub(super) fn pack_block(qw: [i32; 3], qx: [i32; 3], idx: &[u8; 16], out: &mut [u8]) {
     let mut bits = Bits::default();
     bits.push(0b00011, 5);
     bits.push(qw[0] as u64, 10);
@@ -353,18 +318,8 @@ fn round_clamp_bc6h(x: f64) -> i32 {
     t + ((c - t as f64) >= 0.5) as i32
 }
 
-/// LS endpoints from current indices (half-bits domain, W4 weights).
-fn ls_endpoints(halves: &Halves, indices: &[u8; 16]) -> Option<([i32; 3], [i32; 3])> {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::encode::blocks::simd_avx2() {
-        // SAFETY: guarded by the runtime check above.
-        return unsafe { super::bc6h_simd::solve_avx2(halves, indices) };
-    }
-    ls_endpoints_scalar(halves, indices)
-}
-
-/// Scalar twin and oracle for the AVX2 solve. Out of line for the same reason
-/// as [`fit_scalar`].
+/// LS endpoints from current indices (half-bits domain, W4 weights). Scalar twin
+/// and oracle for the AVX2 solve.
 ///
 /// With `w` in 64ths the normal equations reduce to integer sums over the
 /// pixels: `e0 = (sww*sx - sw*swx) / d` and `e1 = e0 + 64*(16*swx - sw*sx) / d`
@@ -372,8 +327,6 @@ fn ls_endpoints(halves: &Halves, indices: &[u8; 16]) -> Option<([i32; 3], [i32; 
 /// the division rounds, and it rounds the same quotient as the textbook form in
 /// `f64` (kept as the test reference), whose terms are these times a power of
 /// two.
-#[cold]
-#[inline(never)]
 pub(super) fn ls_endpoints_scalar(
     halves: &Halves,
     indices: &[u8; 16],
@@ -446,7 +399,13 @@ fn gather_whole(rgba: &[f32], start: usize, stride: usize) -> [[f32; 4]; 16] {
 
 /// The pixels of block (`bx`, `by`), repeating the last column and row where
 /// the block hangs over the surface.
-fn gather_clamped(rgba: &[f32], w: usize, h: usize, bx: usize, by: usize) -> [[f32; 4]; 16] {
+pub(super) fn gather_clamped(
+    rgba: &[f32],
+    w: usize,
+    h: usize,
+    bx: usize,
+    by: usize,
+) -> [[f32; 4]; 16] {
     let mut px = [[0f32; 4]; 16];
     for row in 0..4 {
         for col in 0..4 {
@@ -482,6 +441,12 @@ pub(crate) fn encode_slice_uf16(
         .ok_or(Error::OutOfBounds)?;
     if out.len() < need {
         return Err(Error::TruncatedData);
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::encode::blocks::simd_avx2() {
+        // SAFETY: AVX2 by the check above, and both lengths were checked.
+        unsafe { super::bc6h_simd::encode_slice_avx2(rgba, w, h, out) };
+        return Ok(());
     }
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
@@ -719,7 +684,9 @@ pub(super) mod reference {
 
 #[cfg(test)]
 mod slice_oracle {
-    use super::{encode_slice_uf16, quantize10_for_half, reference};
+    use super::{
+        encode_block_uf16, encode_slice_uf16, gather_clamped, quantize10_for_half, reference,
+    };
 
     /// The closed form against the candidate search, over every target a half
     /// or a clamped refit can produce, with a margin on both sides.
@@ -783,6 +750,12 @@ mod slice_oracle {
             let mut got = vec![0u8; want.len()];
             encode_slice_uf16(&px, w as u32, h as u32, &mut got).unwrap();
             assert_eq!(got, want, "case {case} {w}x{h}");
+            // The path without AVX2, whatever this machine dispatches to.
+            for (n, block) in got.chunks_exact_mut(16).enumerate() {
+                let (bx, by) = (n % w.div_ceil(4), n / w.div_ceil(4));
+                encode_block_uf16(&gather_clamped(&px, w, h, bx, by), block);
+            }
+            assert_eq!(got, want, "scalar, case {case} {w}x{h}");
         }
     }
 }

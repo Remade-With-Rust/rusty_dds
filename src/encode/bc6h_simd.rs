@@ -9,7 +9,9 @@
 
 use std::arch::x86_64::*;
 
-use super::bc6h::{Halves, W4};
+#[cfg(test)]
+use super::bc6h::Halves;
+use super::bc6h::{gather_clamped, pack_block, quantize10_for_half, unquantize_pair, W4};
 
 /// `(64 - w, w)` for the sixteen palette weights, as `madd` operand pairs.
 static W4_PAIRS: [i16; 32] = {
@@ -22,6 +24,106 @@ static W4_PAIRS: [i16; 32] = {
     }
     t
 };
+
+/// The whole slice, one block after another. One feature check per surface, and
+/// each large kernel has a single call site below this loop, so that it can
+/// inline here and leave the pixels in registers between the steps.
+///
+/// # Safety
+///
+/// AVX2; `rgba` holds `w * h` RGBA pixels, `w` and `h` are non-zero, and `out`
+/// holds 16 bytes per block.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn encode_slice_avx2(rgba: &[f32], w: usize, h: usize, out: &mut [u8]) {
+    debug_assert!(rgba.len() >= w * h * 4);
+    let blocks_x = w.div_ceil(4);
+    for (by, row) in out
+        .chunks_exact_mut(blocks_x * 16)
+        .take(h.div_ceil(4))
+        .enumerate()
+    {
+        for (bx, dst) in row.chunks_exact_mut(16).enumerate() {
+            let edge;
+            let (p, stride) = if bx * 4 + 4 <= w && by * 4 + 4 <= h {
+                // All four rows of sixteen floats lie inside the surface.
+                (rgba.as_ptr().add((by * 4 * w + bx * 4) * 4), w * 4)
+            } else {
+                edge = gather_clamped(rgba, w, h, bx, by);
+                (edge.as_ptr() as *const f32, 16)
+            };
+            encode_block(p, stride, dst);
+        }
+    }
+}
+
+/// `super::bc6h::encode_block_uf16` in registers, same steps in the same order.
+///
+/// # Safety
+///
+/// As for [`halves_lanes`].
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
+    let (r, g, b, ends) = halves_lanes(p, stride);
+    let px = [r, g, b];
+    let quantize = |t: __m128i| {
+        let mut e = [0u16; 8];
+        _mm_storeu_si128(e.as_mut_ptr() as *mut __m128i, t);
+        let q = |v: u16| quantize10_for_half(v as i32);
+        ([q(e[0]), q(e[1]), q(e[2])], [q(e[4]), q(e[5]), q(e[6])])
+    };
+    let (mut qw, mut qx) = quantize(ends);
+    // Equal extremes in r, g and b: one colour, all indices 0.
+    let same = _mm_cmpeq_epi16(ends, _mm_unpackhi_epi64(ends, ends));
+    if _mm_movemask_epi8(same) & 0x3F == 0x3F {
+        pack_block(qw, qx, &[0; 16], out);
+        return;
+    }
+
+    // The seed pair, then its refit if that is a strict improvement. Any error
+    // beats the initial one, so the seed is always taken.
+    let (mut cw, mut cx) = (qw, qx);
+    let (mut idx, mut err) = (_mm256_setzero_si256(), i64::MAX);
+    loop {
+        let uq = unquantize_pair(cw, cx);
+        let pal = palette_lanes(_mm_loadu_si128(uq.as_ptr() as *const __m128i));
+        let (mut ci, e) = fit_lanes(px, pal);
+        if e >= err {
+            break;
+        }
+        // Pixel 0's index has no top bit: swap the endpoints and invert
+        // (`15 - v` is `v ^ 15`) when it is set.
+        if _mm_cvtsi128_si32(_mm256_castsi256_si128(ci)) & 8 != 0 {
+            std::mem::swap(&mut cw, &mut cx);
+            ci = _mm256_xor_si256(ci, _mm256_set1_epi16(15));
+        }
+        let refit = err != i64::MAX;
+        (qw, qx, idx, err) = (cw, cx, ci, e);
+        if refit || e == 0 {
+            break;
+        }
+        // The refit sees the indices after the swap, as in the scalar.
+        let Some(t) = solve_lanes(px, idx) else {
+            break;
+        };
+        (cw, cx) = quantize(t);
+        if (cw, cx) == (qw, qx) || (cw, cx) == (qx, qw) {
+            break;
+        }
+    }
+
+    // Even pixels | odd pixels to bytes in pixel order.
+    let (even, odd) = (
+        _mm256_castsi256_si128(idx),
+        _mm256_extracti128_si256(idx, 1),
+    );
+    let mut bytes = [0u8; 16];
+    _mm_storeu_si128(
+        bytes.as_mut_ptr() as *mut __m128i,
+        _mm_or_si128(even, _mm_slli_epi16(odd, 8)),
+    );
+    pack_block(qw, qx, &bytes, out);
+}
 
 /// Sixteen RGBA f32 pixels, rows `stride` floats apart, to UF16 half bits:
 /// (r, g, b) in the module's pixel order, and the channel extremes as eight
@@ -122,8 +224,9 @@ unsafe fn halves_lanes(p: *const f32, stride: usize) -> (__m256i, __m256i, __m25
 /// # Safety
 ///
 /// AVX2.
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn halves_avx2(px: &[[f32; 4]; 16], halves: &mut Halves) -> ([i32; 3], [i32; 3]) {
+unsafe fn halves_avx2(px: &[[f32; 4]; 16], halves: &mut Halves) -> ([i32; 3], [i32; 3]) {
     let (r, g, b, ends) = halves_lanes(px.as_ptr() as *const f32, 16);
     for (v, dst) in [r, g, b].into_iter().zip(halves) {
         let (even, odd) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
@@ -178,8 +281,9 @@ unsafe fn palette_lanes(uq: __m128i) -> [__m256i; 3] {
 /// # Safety
 ///
 /// AVX2.
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn palette_avx2(uq: &[u16; 8], pal: &mut Halves) {
+unsafe fn palette_avx2(uq: &[u16; 8], pal: &mut Halves) {
     let lanes = palette_lanes(_mm_loadu_si128(uq.as_ptr() as *const __m128i));
     for (v, dst) in lanes.into_iter().zip(pal) {
         _mm256_storeu_si256(
@@ -256,6 +360,7 @@ unsafe fn fit_lanes(px: [__m256i; 3], pal: [__m256i; 3]) -> (__m256i, i64) {
 /// # Safety
 ///
 /// AVX2.
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn fit_avx2(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     let load = |v: &[i16; 16]| _mm256_loadu_si256(v.as_ptr() as *const __m256i);
@@ -348,11 +453,9 @@ unsafe fn solve_lanes(px: [__m256i; 3], idx: __m256i) -> Option<__m128i> {
 /// # Safety
 ///
 /// AVX2.
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn solve_avx2(
-    halves: &Halves,
-    indices: &[u8; 16],
-) -> Option<([i32; 3], [i32; 3])> {
+unsafe fn solve_avx2(halves: &Halves, indices: &[u8; 16]) -> Option<([i32; 3], [i32; 3])> {
     let load = |v: &[i16; 16]| _mm256_loadu_si256(v.as_ptr() as *const __m256i);
     let idx = _mm256_cvtepu8_epi16(_mm_loadu_si128(indices.as_ptr() as *const __m128i));
     let t = solve_lanes([load(&halves[0]), load(&halves[1]), load(&halves[2])], idx)?;
