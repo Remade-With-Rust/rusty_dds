@@ -287,18 +287,14 @@ mod fit_oracle {
     }
 }
 
+/// Fit one quantized pair; returns (qw, qx, indices, SSE), swapped if the
+/// anchor pixel needs it.
 #[allow(clippy::type_complexity)]
 fn try_pair(
     halves: &[[i32; 3]; 16],
-    e0: [i32; 3],
-    e1: [i32; 3],
+    mut qw: [i32; 3],
+    mut qx: [i32; 3],
 ) -> ([i32; 3], [i32; 3], [u8; 16], i64) {
-    let mut qw = [0i32; 3];
-    let mut qx = [0i32; 3];
-    for c in 0..3 {
-        qw[c] = quantize10_for_half(e0[c]);
-        qx[c] = quantize10_for_half(e1[c]);
-    }
     let pal = palette(qw, qx);
     let (mut idx, err) = fit(halves, &pal);
     // Anchor: pixel 0's index has 3 bits (MSB implicitly 0). W4 symmetry:
@@ -336,12 +332,23 @@ pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
     }
 
     // Seed: per-channel min/max, then one LS refit round in the half domain.
-    let (mut qw, mut qx, mut idx, err) = try_pair(&halves, hi, lo);
+    let (mut qw, mut qx, mut idx, err) = try_pair(
+        &halves,
+        hi.map(quantize10_for_half),
+        lo.map(quantize10_for_half),
+    );
     if err > 0 {
         if let Some((r0, r1)) = ls_endpoints(&halves, &idx) {
-            let cand = try_pair(&halves, r0, r1);
-            if cand.3 < err {
-                (qw, qx, idx, _) = cand;
+            let r0 = r0.map(quantize10_for_half);
+            let r1 = r1.map(quantize10_for_half);
+            // The same pair, in either order, spans the same sixteen colours
+            // (W4[15-i] == 64 - W4[i]), so its error equals `err` and the
+            // strict test below would reject it: no need to fit it.
+            if (r0, r1) != (qw, qx) && (r0, r1) != (qx, qw) {
+                let cand = try_pair(&halves, r0, r1);
+                if cand.3 < err {
+                    (qw, qx, idx, _) = cand;
+                }
             }
         }
     }
