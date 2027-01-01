@@ -123,6 +123,15 @@ pub(super) fn encode_bc1_bytes(pixels: [[u8; 4]; 16]) -> [u8; 8] {
         let Some((e0, e1)) = ls_endpoints_bc1(&pixels, &best) else {
             break;
         };
+        // A converged solve lands on the pair it came from. The indices are a
+        // function of the ordered pair, so the fit would repeat `best_err` and
+        // be rejected. An incumbent here has c0 > c1, which the nudged pair
+        // matches only when it takes the same 4-color path.
+        let n0 = if e0 == e1 { e0.saturating_add(1) } else { e0 };
+        let pair = n0.max(e1) as u32 | (n0.min(e1) as u32) << 16;
+        if best[..4] == pair.to_le_bytes() {
+            break;
+        }
         // The fit returns only what is strictly better than `best_err`.
         let Some((cand, err)) = pack_bc1_scored_565_nudged(&pixels, e0, e1, psq, best_err) else {
             break;
