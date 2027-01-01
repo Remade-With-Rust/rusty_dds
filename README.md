@@ -91,6 +91,49 @@ Notes on those numbers (2026-08 encoder campaign):
 
 ## Performance snapshot
 
+### 0.11.7 against 0.11.6
+
+Same bytes out, less work. BC7 encodes 1.8–2.0× as fast and decodes 5.2× as fast; BC6H encodes 3.7× as fast.
+
+| Encode | One core | All cores, 1024² |
+|---|---:|---:|
+| BC1 | **1.8–1.9×** | 1.5–1.6× |
+| BC3 | **1.8×** | 1.8× |
+| BC4 | **1.6×** | 1.4× |
+| BC5 | **1.6×** | 1.5× |
+| BC7 | **1.8–2.0×** | 1.7–1.9× |
+| BC6H | **3.7×** | 3.7× |
+| BC1 with RDO (λ = 25) | 1.1× | 1.1× |
+| BC7 with RDO (λ = 25) | 1.2× | 1.2× |
+
+| Decode (one core) | To RGBA8 | To float (`decode_rgba_f32`) |
+|---|---:|---:|
+| BC1 | **2.7×** | 1.4× |
+| BC2 | **2.3×** | 1.4× |
+| BC3 | **1.8×** | 1.4× |
+| BC4 | 1.0× (unchanged) | **3.1×** |
+| BC5 | 1.0× (unchanged) | **3.7×** |
+| BC7 | **5.2×** | **3.2×** |
+
+On a whole 2048² BC7 texture, where 0.11.6 already used every core, decoding to RGBA8 is 1.6× as fast.
+
+Measured on an Intel i7-14650HX under Windows 11 against the 0.11.6 published on crates.io: both versions
+take turns in one process for 31 rounds, and the figure is the median ratio. 0.11.6 against itself stayed
+within 1.2% on one core and 5.1% on all cores. The benchmark stops if the two versions produce different
+bytes. The gains come from AVX2 kernels, chosen at run time; a CPU without AVX2 or a build without the
+`simd` feature runs the scalar code, which was not timed.
+
+```sh
+cargo run --release --manifest-path bench/paired/Cargo.toml          # one core
+cargo run --release --manifest-path bench/paired/Cargo.toml -- all   # all cores
+```
+
+Zstandard-compressed KTX2 files (feature `ktx2-zstd`) open 1.2–1.5× as fast, thanks to `rusty_zstd` 0.5.11.
+
+### Earlier releases
+
+The tables below were measured when each release came out. "Now" in them means that release, not 0.11.7.
+
 Full per-case ledger (102 cases × PSNR + pinned wall) reproduces from the repo:
 
 ```sh
@@ -213,7 +256,8 @@ improve and 4 land within 0.003 dB; per-block damage is scaled by the error a bl
 carries, and exact blocks are never touched.
 
 **BC6H** (`decode_rgba_f32` + `encode_bc6h_uf16`, mode 11): Polyhaven CC0 HDRIs round-trip at
-**48.0–56.6 dB** log-PSNR, 3.1–9.4 Mpx/s encode.
+**48.0–56.6 dB** log-PSNR. Encoding runs at about 120 Mpx/s on one core (i7-14650HX, a 64×64 crop of
+`golden_bay` repeated over 1,024 blocks; `bench/paired`).
 
 | Dimension | Conventional DDS stacks | **rusty_dds (Rust)** |
 |---|:---:|:---:|
@@ -312,7 +356,7 @@ rusty_dds = "0.11"
 |---------|---------|----------|
 | `decode` | yes | `decode_rgba8`, `decode_rgba_f32` (every format: BC6H, BCn, float / 16-bit / packed uncompressed), `bcdec_rs` |
 | `encode` | yes | `encode_from_rgba8`, `encode_bc6h_uf16`, `EncodeLayout`, `EncodeQuality`, opt-in RDO |
-| `simd` | yes | AVX2 encode kernels — runtime-detected, scalar fallback, **byte-identical output**. Turn it off for a build the compiler proves contains no `unsafe`. |
+| `simd` | yes | AVX2 encode and decode kernels — runtime-detected, scalar fallback, **byte-identical output**. Turn it off for a build the compiler proves contains no `unsafe`. |
 | `tuning` | **no** | Development only. Re-opens the frozen encoder constants to `RUSTY_DDS_*` environment overrides for campaign sweeps. Never ship with it on — output would stop being a pure function of its inputs. |
 
 Always on: container R/W, zero-copy `DdsView`, `SubresourceId` / `surface()`,
