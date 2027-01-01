@@ -151,6 +151,8 @@ struct Order {
     lo: [i32; 8],
     hi: [i32; 8],
     swap: [i32; 8],
+    /// The pixel in each dword of the two `hadd`-ordered vectors.
+    pixel: [[i32; 8]; 2],
     /// Pixel -> byte of the packed index vector built by `index_bytes`.
     place: [u8; 16],
 }
@@ -180,6 +182,7 @@ impl Order {
             lo: [0; 8],
             hi: [0; 8],
             swap: [0; 8],
+            pixel: [[0; 8]; 2],
             place: [0; 16],
         };
         let mut used = [false; 16];
@@ -207,6 +210,7 @@ impl Order {
                 // low eight bytes and pixels 2, 3 in the high ones.
                 let (r, p) = (2 * half + x / 4, x % 4);
                 assert!(sub[out[half]] == (r >= n0 / 4) as usize);
+                o.pixel[half][p / 2 * 4 + 2 * (x / 4) + p % 2] = out[half] as i32;
                 o.place[out[half]] = (p / 2 * 8 + 2 * r + p % 2) as u8;
                 half += 1;
             }
@@ -224,21 +228,19 @@ static ORDER: [Order; 8] = {
     [o(0), o(1), o(2), o(3), o(4), o(5), o(6), o(7)]
 };
 
-/// Twin of `fit_partition`: both subsets of shape `k` fitted together, from the
-/// seed endpoints `[s0e0, s0e1, s1e0, s1e1]` (byte 3 must be 0).
+/// Twin of `fit_partition`: both subsets of shape `k` fitted together.
 pub(in super::super) fn fit_shape_avx2(
     pixels: &[[u8; 4]; 16],
     k: usize,
-    seeds: [[u8; 4]; 4],
     err_limit: i32,
 ) -> Option<Fit> {
     debug_assert!(has_avx2());
     // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above).
     unsafe {
         match MEMBERS[k & 7].n[0] {
-            4 => fit_shape_avx2_impl::<1>(pixels, k & 7, seeds, err_limit),
-            8 => fit_shape_avx2_impl::<2>(pixels, k & 7, seeds, err_limit),
-            _ => fit_shape_avx2_impl::<3>(pixels, k & 7, seeds, err_limit),
+            4 => fit_shape_avx2_impl::<1>(pixels, k & 7, err_limit),
+            8 => fit_shape_avx2_impl::<2>(pixels, k & 7, err_limit),
+            _ => fit_shape_avx2_impl::<3>(pixels, k & 7, err_limit),
         }
     }
 }
@@ -537,6 +539,58 @@ unsafe fn fit_ends<const P: i16, const R0: usize>(pre: &Prepared, e: __m256i) ->
     }
 }
 
+/// Twin of `luma_extrema` for both subsets: the brightest and the darkest pixel
+/// of each, as the endpoint words [`fit_ends`] takes.
+///
+/// `px` holds colours scaled by -16, so `2r + 3g + b` comes out as a multiple of
+/// 16 that falls as the luminance rises, with room for the pixel number below.
+/// The least key is the brightest pixel; with the bits above the number inverted
+/// it is the darkest. Either way the lower pixel wins a tie.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn seed_ends<const R0: usize>(
+    pixels: &[[u8; 4]; 16],
+    px: &[__m256i; 4],
+    pixel: &[[i32; 8]; 2],
+) -> __m256i {
+    let luma = _mm256_setr_epi16(2, 3, 1, 0, 2, 3, 1, 0, 2, 3, 1, 0, 2, 3, 1, 0);
+    let key = |a: __m256i, b: __m256i, pixel: &[i32; 8]| {
+        let l = _mm256_hadd_epi32(_mm256_madd_epi16(a, luma), _mm256_madd_epi16(b, luma));
+        _mm256_or_si256(l, _mm256_loadu_si256(pixel.as_ptr() as *const __m256i))
+    };
+    let invert = _mm256_set1_epi32(!15);
+    // Two candidates per register: [a0 b0 a1 b1].
+    let fold =
+        |v: __m256i| _mm_min_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let k01 = key(px[0], px[1], &pixel[0]);
+    let k23 = key(px[2], px[3], &pixel[1]);
+    let (hi01, lo01) = (fold(k01), fold(_mm256_xor_si256(k01, invert)));
+    let (hi23, lo23) = (fold(k23), fold(_mm256_xor_si256(k23, invert)));
+    // Per register: [brightest a, b, darkest a, b].
+    let r0 = _mm_unpacklo_epi64(hi01, lo01);
+    let r1 = _mm_unpackhi_epi64(hi01, lo01);
+    let r2 = _mm_unpacklo_epi64(hi23, lo23);
+    let r3 = _mm_unpackhi_epi64(hi23, lo23);
+    let (s0, s1) = match R0 {
+        1 => (r0, _mm_min_epi32(_mm_min_epi32(r1, r2), r3)),
+        2 => (_mm_min_epi32(r0, r1), _mm_min_epi32(r2, r3)),
+        _ => (_mm_min_epi32(_mm_min_epi32(r0, r1), r2), r3),
+    };
+    let (s0, s1) = (_mm_castsi128_ps(s0), _mm_castsi128_ps(s1));
+    let best = _mm_min_epi32(
+        _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(s0, s1)),
+        _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(s0, s1)),
+    );
+    let mut at = [0u32; 4];
+    _mm_storeu_si128(at.as_mut_ptr() as *mut __m128i, best);
+    let p = at.map(|i| i32::from_le_bytes(pixels[i as usize & 15]));
+    let e = _mm_and_si128(
+        _mm_setr_epi32(p[0], p[1], p[2], p[3]),
+        _mm_set1_epi32(0x00FF_FFFF),
+    );
+    _mm256_cvtepu8_epi16(e)
+}
+
 /// `R0` is subset 0's size in registers of four pixels.
 ///
 /// The scalar fit abandons a candidate once its prefix reaches the budget. Errors
@@ -545,7 +599,6 @@ unsafe fn fit_ends<const P: i16, const R0: usize>(pre: &Prepared, e: __m256i) ->
 unsafe fn fit_shape_avx2_impl<const R0: usize>(
     pixels: &[[u8; 4]; 16],
     k: usize,
-    seeds: [[u8; 4]; 4],
     err_limit: i32,
 ) -> Option<Fit> {
     let src = pixels.as_ptr() as *const __m256i;
@@ -587,7 +640,7 @@ unsafe fn fit_shape_avx2_impl<const R0: usize>(
         rest,
     };
 
-    let e = _mm256_cvtepu8_epi16(_mm_loadu_si128(seeds.as_ptr() as *const __m128i));
+    let e = seed_ends::<R0>(pixels, &pre.px, &order.pixel);
     let best = fit_ends::<0, R0>(&pre, e).min(fit_ends::<1, R0>(&pre, e));
     let first0 = _mm_cvtsi128_si32(best.err);
     let first1 = _mm_extract_epi32::<3>(best.err);
@@ -718,7 +771,7 @@ mod tests {
 
     fn fit_fast(px: &[[u8; 4]; 16], k: usize, limit: i64) -> Option<Fit> {
         let limit = limit.clamp(0, i32::MAX as i64) as i32;
-        fit_shape_avx2(px, k, seed_ends(px, k), limit)
+        fit_shape_avx2(px, k, limit)
     }
 
     /// Whole fits against the scalar, with limits on both sides of every
@@ -747,6 +800,37 @@ mod tests {
             }
         }
         assert!(hits > 60_000, "only {hits} accepted fits");
+    }
+
+    /// Luminance ties between different colours: the lower pixel must win.
+    #[test]
+    fn seed_ties_match_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut next = rng(0x6e1b_24d8_95af_c073);
+        // All of luminance 600 but the last two.
+        let tied = [
+            [100, 100, 100, 255],
+            [103, 98, 100, 255],
+            [97, 102, 100, 255],
+            [100, 99, 103, 255],
+            [99, 100, 102, 255],
+            [110, 120, 130, 255],
+            [90, 80, 70, 255],
+        ];
+        for case in 0..40_000usize {
+            let r = next();
+            let kinds = [5, 6, 7][case % 3];
+            let mut px = [[0u8; 4]; 16];
+            for (i, p) in px.iter_mut().enumerate() {
+                *p = tied[(r >> (4 * i)) as usize % 16 % kinds];
+            }
+            for k in 0..8 {
+                let slow = fit_partition(&px, k, i64::MAX);
+                assert_eq!(fit_fast(&px, k, i64::MAX), slow, "{px:?} shape {k}");
+            }
+        }
     }
 
     /// Every pair of extreme endpoints: the palette and key ranges at their

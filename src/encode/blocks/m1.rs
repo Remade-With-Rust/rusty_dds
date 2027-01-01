@@ -232,23 +232,9 @@ fn fit_shape(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
     if super::simd::has_avx2() {
         // Block errors stay far below `i32::MAX`.
         let limit = err_limit.clamp(0, i32::MAX as i64) as i32;
-        return super::simd::m1::fit_shape_avx2(pixels, k, seed_ends(pixels, k), limit);
+        return super::simd::m1::fit_shape_avx2(pixels, k, limit);
     }
     fit_partition(pixels, k, err_limit)
-}
-
-/// Seed endpoints of both subsets, `[s0max, s0min, s1max, s1min]` by luminance,
-/// the lowest pixel winning ties. Byte 3 is 0.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(super) fn seed_ends(pixels: &[[u8; 4]; 16], k: usize) -> [[u8; 4]; 4] {
-    let m = &MEMBERS[k & 7];
-    let mut out = [[0u8; 4]; 4];
-    for s in 0..2 {
-        let (e0, e1) = luma_extrema(pixels, &m.idx[s][..m.n[s].min(16)]);
-        out[2 * s] = [e0[0], e0[1], e0[2], 0];
-        out[2 * s + 1] = [e1[0], e1[1], e1[2], 0];
-    }
-    out
 }
 
 /// Luminance extrema `(max, min)` over the listed pixels, first one on ties.
