@@ -57,7 +57,8 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-all-features = true
+# The public ones: features whose name starts with `__` are not part of the API.
+features = ["ktx2-zstd", "ktx2-zlib"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
