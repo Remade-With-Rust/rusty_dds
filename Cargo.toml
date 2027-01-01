@@ -1,6 +1,6 @@
 [package]
 name = "rusty_dds"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 authors = [
     "Mike Dilger <mike@optcomp.nz>",
     "Remade With Rust / Mata Network",

@@ -3,7 +3,7 @@
 All notable changes to `rusty_dds`. Dates are release dates; every performance
 figure is reproducible from the repo with the command given beside it.
 
-## [1.0.0-rc.1](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.7...v1.0.0-rc.1) - 2027-01-01
+## [1.0.0](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.7...v1.0.0) - 2027-01-01
 
 Most programs only change the version number. Everything that can break one is in
 [docs/migration-1.0.md](docs/migration-1.0.md).

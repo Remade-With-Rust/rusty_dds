@@ -3,7 +3,7 @@
 # Within 1.x a `feat` commit raises the minor version and a `fix` the patch.
 # release-plz does that by itself: never change `version` in Cargo.toml by hand.
 #
-# The steps 0.11 -> 1.0.0-rc.1 -> 1.0.0 are the exception. They are set by hand,
+# The step 0.11 -> 1.0.0 was the exception. It was set by hand,
 # and a version that is not on crates.io yet is published as soon as the commit
 # reaches master.
 

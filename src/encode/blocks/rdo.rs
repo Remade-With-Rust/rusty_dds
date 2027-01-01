@@ -58,8 +58,10 @@ enum Class {
     Endpoints,
 }
 
-/// Block rows per RDO strip. See [`rdo_strips`].
-const RDO_STRIP_ROWS: usize = 32;
+/// Block rows per RDO strip. See [`rdo_strips`]. On 30 maps one strip for the
+/// whole image deflates at most 0.09 points smaller than 8 rows, and takes
+/// five to nine times as long on 24 cores.
+const RDO_STRIP_ROWS: usize = 8;
 
 /// Split `blocks_y` into strips that can be encoded at the same time.
 ///

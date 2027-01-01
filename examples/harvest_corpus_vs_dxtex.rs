@@ -2,11 +2,12 @@
 //!
 //! ```text
 //! python corpus/fetch_ambientcg.py   # once
-//! cargo run --release --example harvest_corpus_vs_dxtex
+//! cargo run --release --example harvest_corpus_vs_dxtex                # as shipped
+//! cargo run --release --example harvest_corpus_vs_dxtex -- --one-core  # both on one core
 //! ```
 //!
 //! Requires `tools/dxtex_decode_bench/build/dxtex_roundtrip[.exe]`.
-//! Writes `docs/artifacts/corpus-vs-directxtex.{json,md}`.
+//! Writes `docs/artifacts/corpus-vs-directxtex[-one-core].{json,md}`.
 
 use rusty_dds::*;
 use std::fs;
@@ -14,10 +15,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+#[path = "common/one_core.rs"]
+mod one_core;
+
 const ENCODE_ITERS: u32 = 3;
 const TIE_DB: f64 = 0.25;
 
 fn main() {
+    let one_core = one_core::requested();
+    let stem = if one_core {
+        "corpus-vs-directxtex-one-core"
+    } else {
+        "corpus-vs-directxtex"
+    };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let corpus = root.join("corpus");
     let manifest_path = corpus.join("manifest.json");
@@ -202,12 +212,17 @@ fn main() {
         "peers": ["rusty_dds", "Microsoft DirectXTex"],
         "corpus": "corpus/manifest.json",
         "notes": [
-            "Proxy cook corpus (not Star Citizen / Cry). License: CC0 via ambientCG.",
+            "Textures: ambientCG (CC0).",
             "Albedo Color → BC1/BC7; NormalGL → BC5U/S (R,G); Roughness → BC4U/S (R).",
             "BC7 peer: TEX_COMPRESS_BC7_QUICK. DirectXTex encode_ns from dxtex_roundtrip JSON.",
             "rusty encode: best of 3 iters (encode only). Quality: ±0.25 dB tie band.",
             "ratio < 1 ⇒ rusty_dds faster.",
-            "rusty strip-parallel encode (≥4096 blocks); DX peer is TEX_COMPRESS_DEFAULT (no PARALLEL).",
+            if one_core {
+                "Both programs pinned to the same single core."
+            } else {
+                "Default settings of both: rusty_dds uses every core, TEX_COMPRESS_DEFAULT uses one."
+            },
+            concat!("rusty_dds ", env!("CARGO_PKG_VERSION"), "."),
         ],
         "rows": rows,
         "summary": {
@@ -226,9 +241,9 @@ fn main() {
         },
     });
 
-    let json_path = artifacts.join("corpus-vs-directxtex.json");
+    let json_path = artifacts.join(format!("{stem}.json"));
     fs::write(&json_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
-    write_md(&artifacts, &report);
+    write_md(&artifacts, stem, &report);
     println!(
         "\n{}",
         serde_json::to_string_pretty(&report["summary"]).unwrap()
@@ -350,6 +365,10 @@ fn dxtex_roundtrip(
             best_enc = best_enc.min(ns);
         }
         last_decoded = Some(fs::read(&out_path).map_err(|e| e.to_string())?);
+        // A run of seconds repeats closely enough; the short ones need the rest.
+        if best_enc > 2e9 {
+            break;
+        }
     }
     let decoded = last_decoded.ok_or_else(|| "no decode".to_string())?;
     if decoded.len() != pixels.len() {
@@ -457,7 +476,7 @@ fn downscale_16_to_8(data: &[u8]) -> Vec<u8> {
     data.chunks_exact(2).map(|c| c[0]).collect()
 }
 
-fn write_md(dir: &Path, report: &serde_json::Value) {
+fn write_md(dir: &Path, stem: &str, report: &serde_json::Value) {
     let mut md = String::new();
     md.push_str("# Corpus encode: rusty_dds vs DirectXTex\n\n");
     if let Some(notes) = report["notes"].as_array() {
@@ -524,7 +543,7 @@ fn write_md(dir: &Path, report: &serde_json::Value) {
             r["quality_verdict"].as_str().unwrap_or(""),
         ));
     }
-    let path = dir.join("corpus-vs-directxtex.md");
+    let path = dir.join(format!("{stem}.md"));
     fs::write(&path, md).unwrap();
     println!("Wrote {}", path.display());
 }
