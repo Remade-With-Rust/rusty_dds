@@ -59,22 +59,22 @@ fn half_from_interp(v: i32) -> i32 {
 }
 
 /// Best 10-bit quantized endpoint whose DECODED half value approximates the
-/// target half bits (searched ±2 around the analytic estimate).
+/// target half bits, lowest `q` on ties.
+///
+/// `decode(q)` is `q * 31 + 15` for 1..=1022 and pinned to 0 and 31743 at the
+/// ends, so the nearest is `target / 31` away from the pins; the two
+/// thresholds are where a pin becomes nearer than its neighbour. Targets above
+/// 31805 (reachable from the least-squares refit only) give 0: that is this
+/// encoder's established output for them, and it is frozen.
+#[inline]
 fn quantize10_for_half(target_half: i32) -> i32 {
-    // decode(q) at w=0: half = (unquantize10(q)*31)>>6 with unq ~= q*64,
-    // so half ~= q*31 and the estimate is simply half/31.
-    let est = target_half / 31;
-    let mut best_q = 0;
-    let mut best_e = i64::MAX;
-    for q in (est - 2).max(0)..=(est + 2).min(1023) {
-        let h = half_from_interp(unquantize10(q));
-        let e = ((h - target_half) as i64).pow(2);
-        if e < best_e {
-            best_e = e;
-            best_q = q;
-        }
+    if target_half <= 23 || target_half > 31805 {
+        0
+    } else if target_half > 31720 {
+        1023
+    } else {
+        (target_half / 31).clamp(1, 1022)
     }
-    best_q
 }
 
 /// 16-entry joint RGB palette in half-bits for a quantized endpoint pair.
@@ -721,7 +721,16 @@ mod reference {
 
 #[cfg(test)]
 mod slice_oracle {
-    use super::{encode_slice_uf16, reference};
+    use super::{encode_slice_uf16, quantize10_for_half, reference};
+
+    /// The closed form against the candidate search, over every target a half
+    /// or a clamped refit can produce, with a margin on both sides.
+    #[test]
+    fn quantize_closed_form_matches_search() {
+        for t in -200..=66_000 {
+            assert_eq!(quantize10_for_half(t), reference::quantize(t), "t = {t}");
+        }
+    }
 
     /// The shipped encoder against the reference, over block shapes that reach
     /// every shortcut: flat, two-colour, near-flat, smooth, noisy, subnormal,
