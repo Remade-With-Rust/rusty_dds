@@ -6,7 +6,7 @@
 //! part of the contract — the same source bytes and the same crate version
 //! produce the same payload on every machine.
 //!
-//! The non-default `tuning` feature re-opens each constant to a `RUSTY_DDS_*`
+//! The non-default `__tuning` feature re-opens each constant to a `RUSTY_DDS_*`
 //! environment override (read once per process) so the campaign harnesses can
 //! still sweep them. It is a development feature; it is never on by default and
 //! never on in a published build.
@@ -30,7 +30,7 @@ pub(crate) const BC45_UNSIGNED_WINDOW: bool = false;
 /// The exception, recorded so it is not rediscovered: `Wood095_NormalGL` bc5s
 /// goes from a tie (-0.09 dB, inside the 0.25 dB deadband) to a loss (-0.51 dB).
 /// That is the whole price. Opt back in with `RUSTY_DDS_BC45S_WINDOW=1` under
-/// the `tuning` feature.
+/// the `__tuning` feature.
 pub(crate) const BC45_SIGNED_WINDOW: bool = false;
 
 /// BC2/BC3 alpha endpoint selection search (worth +1.8..+3.2 dB on the CryTIF set).
@@ -49,7 +49,7 @@ pub(crate) const ALPHA_SELECT: bool = true;
 /// encode time and buys 0.29-0.99 dB, and the LS refine costs 3-6% for up to
 /// 0.41 dB. Those pay. This one does not.
 ///
-/// Opt back in with `RUSTY_DDS_BC1_PCA=1` under the `tuning` feature.
+/// Opt back in with `RUSTY_DDS_BC1_PCA=1` under the `__tuning` feature.
 pub(crate) const BC1_PCA_SEED: bool = false;
 
 /// BC1 565-lattice contract-refine rounds.
@@ -58,7 +58,7 @@ pub(crate) const BC1_LATTICE_ROUNDS: u32 = 3;
 /// BC1 lattice gate: refine when the residual exceeds this. `0` = whenever non-zero.
 pub(crate) const BC1_LATTICE_MIN_ERR: i32 = 0;
 
-#[cfg(not(feature = "tuning"))]
+#[cfg(not(feature = "__tuning"))]
 mod imp {
     use super::*;
 
@@ -92,7 +92,7 @@ mod imp {
     }
 }
 
-#[cfg(feature = "tuning")]
+#[cfg(feature = "__tuning")]
 mod imp {
     use super::*;
     use std::sync::OnceLock;

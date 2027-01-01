@@ -55,7 +55,7 @@ fn load_role_png(path: &std::path::Path, role: &str) -> Result<(u32, u32, Vec<u8
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
+    let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let data = &buf[..info.buffer_size()];
     let data8: Vec<u8> = match info.bit_depth {

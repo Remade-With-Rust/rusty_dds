@@ -80,7 +80,7 @@ fn median(v: &mut [f64]) -> f64 {
 fn load_png(path: &str) -> (u32, u32, Vec<u8>) {
     let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"))));
     let mut r = dec.read_info().unwrap();
-    let mut buf = vec![0; r.output_buffer_size().expect("png too large")];
+    let mut buf = vec![0; r.output_buffer_size()];
     let info = r.next_frame(&mut buf).unwrap();
     let px = (info.width * info.height) as usize;
     let rgba: Vec<u8> = match (info.color_type, info.bit_depth) {

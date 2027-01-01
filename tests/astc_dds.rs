@@ -42,7 +42,6 @@ fn sample_dds(w: u32, h: u32, fp: AstcFootprint, srgb: bool, mips: u32, layers: 
 
 #[test]
 fn dxgi_astc_values_follow_the_convention() {
-    use num_traits::FromPrimitive;
     assert_eq!(DxgiFormat::ASTC_4X4_Typeless as u32, 133);
     assert_eq!(DxgiFormat::ASTC_4X4_UNorm as u32, 134);
     assert_eq!(DxgiFormat::ASTC_12X12_UNorm_sRGB as u32, 187);

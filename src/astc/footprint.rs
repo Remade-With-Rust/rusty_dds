@@ -41,29 +41,53 @@ const LEGAL_3D: [(u8, u8, u8); 10] = [
 ];
 
 impl AstcFootprint {
+    /// 4x4.
     pub const B4X4: Self = Self::raw(4, 4, 1);
+    /// 5x4.
     pub const B5X4: Self = Self::raw(5, 4, 1);
+    /// 5x5.
     pub const B5X5: Self = Self::raw(5, 5, 1);
+    /// 6x5.
     pub const B6X5: Self = Self::raw(6, 5, 1);
+    /// 6x6.
     pub const B6X6: Self = Self::raw(6, 6, 1);
+    /// 8x5.
     pub const B8X5: Self = Self::raw(8, 5, 1);
+    /// 8x6.
     pub const B8X6: Self = Self::raw(8, 6, 1);
+    /// 8x8.
     pub const B8X8: Self = Self::raw(8, 8, 1);
+    /// 10x5.
     pub const B10X5: Self = Self::raw(10, 5, 1);
+    /// 10x6.
     pub const B10X6: Self = Self::raw(10, 6, 1);
+    /// 10x8.
     pub const B10X8: Self = Self::raw(10, 8, 1);
+    /// 10x10.
     pub const B10X10: Self = Self::raw(10, 10, 1);
+    /// 12x10.
     pub const B12X10: Self = Self::raw(12, 10, 1);
+    /// 12x12.
     pub const B12X12: Self = Self::raw(12, 12, 1);
+    /// 3x3x3.
     pub const B3X3X3: Self = Self::raw(3, 3, 3);
+    /// 4x3x3.
     pub const B4X3X3: Self = Self::raw(4, 3, 3);
+    /// 4x4x3.
     pub const B4X4X3: Self = Self::raw(4, 4, 3);
+    /// 4x4x4.
     pub const B4X4X4: Self = Self::raw(4, 4, 4);
+    /// 5x4x4.
     pub const B5X4X4: Self = Self::raw(5, 4, 4);
+    /// 5x5x4.
     pub const B5X5X4: Self = Self::raw(5, 5, 4);
+    /// 5x5x5.
     pub const B5X5X5: Self = Self::raw(5, 5, 5);
+    /// 6x5x5.
     pub const B6X5X5: Self = Self::raw(6, 5, 5);
+    /// 6x6x5.
     pub const B6X6X5: Self = Self::raw(6, 6, 5);
+    /// 6x6x6.
     pub const B6X6X6: Self = Self::raw(6, 6, 6);
 
     /// The 14 2D footprints, smallest block (highest bit rate) first.

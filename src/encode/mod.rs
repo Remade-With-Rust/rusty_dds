@@ -28,8 +28,8 @@ use crate::{Dds, NewDxgiParams};
 /// Candidates are always legal BCn by construction, so decodability is never at
 /// risk — only the rate/quality point moves.
 ///
-/// Cost is roughly 3.5x encode time on the affected formats, and RDO encodes
-/// serially for determinism, so it is a cook-time setting.
+/// Cost is roughly 3.5x encode time on the affected formats, so it is a cook-time
+/// setting. Like every encode, the output is the same on any number of cores.
 ///
 /// ```
 /// use rusty_dds::{DecodeContent, EncodeLayout, Rdo};
@@ -47,9 +47,9 @@ pub enum Rdo {
     /// Lagrangian strength. Higher trades more distortion for a smaller
     /// compressed payload; `0.0` behaves exactly like [`Rdo::Off`].
     ///
-    /// Measured on the 102-case corpus (payloads deflated at level 8):
-    /// BC1 `25` = -7.1% at +0.17 dB, BC1 `50` = -10.4% at +0.11 dB,
-    /// BC7 `4` = -2.3% at +0.03 dB, BC7 `10` = -3.9% at +0.02 dB.
+    /// Measured on 30 textures (payloads deflated at level 8):
+    /// BC1 `25` = -6.8% at +0.18 dB, BC1 `50` = -10.0% at +0.11 dB,
+    /// BC7 `4` = -2.2% at +0.03 dB, BC7 `10` = -3.8% at +0.02 dB.
     Lambda(f32),
 }
 
@@ -84,14 +84,19 @@ impl Rdo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EncodeLayout {
+    /// Format to encode to.
     pub content: DecodeContent,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Volume depth; `1` for 2D / array / cubemap.
     pub depth: u32,
+    /// Number of mip levels to make, the full-size one included.
     pub mipmap_levels: u32,
     /// Non-cubemap array length, or `6 * cube_count` when [`Self::is_cubemap`].
     pub array_layers: u32,
+    /// Whether the layers are cubemap faces.
     pub is_cubemap: bool,
     /// BC4/5 search effort. Default [`EncodeQuality::Quality`].
     pub quality: blocks::EncodeQuality,
@@ -101,6 +106,7 @@ pub struct EncodeLayout {
 }
 
 impl EncodeLayout {
+    /// One 2D image: no mip levels, layers or depth.
     pub fn flat_2d(content: DecodeContent, width: u32, height: u32) -> Self {
         Self {
             content,
@@ -115,21 +121,25 @@ impl EncodeLayout {
         }
     }
 
+    /// Make this many mip levels, each averaged from the one above. At least 1.
     pub fn with_mips(mut self, levels: u32) -> Self {
         self.mipmap_levels = levels.max(1);
         self
     }
 
+    /// Encode this many layers, one after another in the source. At least 1.
     pub fn with_array(mut self, layers: u32) -> Self {
         self.array_layers = layers.max(1);
         self
     }
 
+    /// Encode a volume this deep, slice after slice in the source. At least 1.
     pub fn with_depth(mut self, depth: u32) -> Self {
         self.depth = depth.max(1);
         self
     }
 
+    /// Set the search effort. See [`EncodeQuality`].
     pub fn with_quality(mut self, quality: blocks::EncodeQuality) -> Self {
         self.quality = quality;
         self
@@ -141,6 +151,7 @@ impl EncodeLayout {
         self
     }
 
+    /// Treat the layers as cubemap faces, and use six if there are fewer.
     pub fn cubemap(mut self) -> Self {
         self.is_cubemap = true;
         if self.array_layers < 6 {
@@ -465,12 +476,14 @@ fn encode_slice(
         DecodeContent::Bc5UNorm => encode_bc5_surface(rgba, width, height, false, out),
         DecodeContent::Bc5SNorm => encode_bc5_surface(rgba, width, height, true, out),
         DecodeContent::Bc7 => {
-            #[cfg(feature = "decode")]
-            {
-                let lambda = rdo.strength();
-                if lambda > 0.0 {
-                    return blocks::encode_image_bc7_rdo(rgba, width, height, lambda, out);
-                }
+            let lambda = rdo.strength();
+            if lambda > 0.0 {
+                // BC7 RDO measures candidates with the decoder. Without it the
+                // request is refused, not quietly ignored.
+                #[cfg(feature = "decode")]
+                return blocks::encode_image_bc7_rdo(rgba, width, height, lambda, out);
+                #[cfg(not(feature = "decode"))]
+                return Err(Error::UnsupportedFormat);
             }
             blocks::encode_image(rgba, width, height, 16, blocks::encode_bc7_mode6, out)
         }

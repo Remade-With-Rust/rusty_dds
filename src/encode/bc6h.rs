@@ -63,12 +63,11 @@ fn half_from_interp(v: i32) -> i32 {
 ///
 /// `decode(q)` is `q * 31 + 15` for 1..=1022 and pinned to 0 and 31743 at the
 /// ends, so the nearest is `target / 31` away from the pins; the two
-/// thresholds are where a pin becomes nearer than its neighbour. Targets above
-/// 31805 (reachable from the least-squares refit only) give 0: that is this
-/// encoder's established output for them, and it is frozen.
+/// thresholds are where a pin becomes nearer than its neighbour. A target past
+/// the largest half (the least-squares refit can overshoot) takes the top pin.
 #[inline]
 pub(super) fn quantize10_for_half(target_half: i32) -> i32 {
-    if target_half <= 23 || target_half > 31805 {
+    if target_half <= 23 {
         0
     } else if target_half > 31720 {
         1023
@@ -545,6 +544,7 @@ pub(super) mod reference {
     pub(in crate::encode) type Pixels = [[i32; 3]; 16];
 
     pub(super) fn quantize(target_half: i32) -> i32 {
+        let target_half = target_half.min(31743);
         let est = target_half / 31;
         let mut best_q = 0;
         let mut best_e = i64::MAX;

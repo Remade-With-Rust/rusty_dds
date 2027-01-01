@@ -159,7 +159,7 @@ pub(crate) fn read_bits(src: u128, pos: u32, n: u32) -> u32 {
 /// Each value takes its own `bits` low bits and its share of the trit/quint
 /// block bits; trit/quint bits belonging to values past the end of the
 /// sequence are zero, as the specification requires for a final partial block.
-/// (The parser uses [`decode_map`]; this is the differential harness's entry.)
+/// (The parser uses `decode_map`; this is the differential harness's entry.)
 #[cfg_attr(not(any(test, feature = "__astc_internals")), allow(dead_code))]
 pub fn decode(src: u128, start: u32, range: usize, out: &mut [u8]) {
     decode_map(src, start, range, out, |v| v as u8);

@@ -1,9 +1,11 @@
 # release-plz configuration (https://release-plz.dev/docs/config).
 #
-# On a 0.x crate release-plz treats a `feat` commit as a patch bump by default.
-# This crate signals new public surface with a minor bump (0.10 -> 0.11), so a
-# `feat` always increments the minor version. Never hand-bump `version` in
-# Cargo.toml: a hand bump makes the next release PR re-bump for the changelog.
+# Within 1.x a `feat` commit raises the minor version and a `fix` the patch.
+# release-plz does that by itself: never change `version` in Cargo.toml by hand.
+#
+# The step 0.11 -> 1.0.0 was the exception. It was set by hand,
+# and a version that is not on crates.io yet is published as soon as the commit
+# reaches master.
 
 [workspace]
 features_always_increment_minor = true

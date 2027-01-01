@@ -26,7 +26,8 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::fmt;
 use std::io::{Read, Write};
 
-#[derive(Clone)]
+/// The 124-byte `DDS_HEADER` every DDS file starts with, after the magic number.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Header {
     // Size of this structure in bytes; set to 124
     // technically not required, we could take this out
@@ -105,6 +106,10 @@ impl Default for Header {
 }
 
 impl Header {
+    /// A header for a texture in a Direct3D 9 format.
+    ///
+    /// `mipmap_levels` and `depth` are `None` for one level and for a texture that
+    /// is not a volume. `caps2` holds the cubemap or volume flags to write.
     pub fn new_d3d(
         height: u32,
         width: u32,
@@ -152,7 +157,13 @@ impl Header {
             header.flags |= HeaderFlags::LINEARSIZE;
             let pitch_height = format.get_pitch_height();
             let raw_height = height.div_ceil(pitch_height);
-            header.linear_size = Some(pitch * raw_height * depth);
+            // The field is 32 bits in the file, so a larger level has no header.
+            header.linear_size = Some(
+                pitch
+                    .checked_mul(raw_height)
+                    .and_then(|n| n.checked_mul(depth))
+                    .ok_or(Error::OutOfBounds)?,
+            );
         } else {
             header.flags |= HeaderFlags::PITCH;
             header.pitch = Some(pitch);
@@ -161,6 +172,9 @@ impl Header {
         Ok(header)
     }
 
+    /// A header for a texture in a DXGI format. It needs a [`Header10`](crate::Header10) beside it.
+    ///
+    /// The arguments are those of [`Header::new_d3d`], plus the number of layers.
     pub fn new_dxgi(
         height: u32,
         width: u32,
@@ -214,7 +228,13 @@ impl Header {
             header.flags |= HeaderFlags::LINEARSIZE;
             let pitch_height = format.get_pitch_height();
             let raw_height = height.div_ceil(pitch_height);
-            header.linear_size = Some(pitch * raw_height * depth);
+            // The field is 32 bits in the file, so a larger level has no header.
+            header.linear_size = Some(
+                pitch
+                    .checked_mul(raw_height)
+                    .and_then(|n| n.checked_mul(depth))
+                    .ok_or(Error::OutOfBounds)?,
+            );
         } else {
             header.flags |= HeaderFlags::PITCH;
             header.pitch = Some(pitch);
@@ -223,6 +243,7 @@ impl Header {
         Ok(header)
     }
 
+    /// Reads the 124-byte structure, without the magic number before it.
     pub fn read<R: Read>(mut r: R) -> Result<Header, Error> {
         let size = r.read_u32::<LittleEndian>()?;
         if size != 124 {
@@ -277,6 +298,7 @@ impl Header {
         })
     }
 
+    /// Writes the 124-byte structure, without the magic number before it.
     pub fn write<W: Write>(&self, w: &mut W) -> Result<(), Error> {
         w.write_u32::<LittleEndian>(self.size)?;
         w.write_u32::<LittleEndian>(self.flags.bits())?;
@@ -327,6 +349,7 @@ impl fmt::Debug for Header {
 }
 
 bitflags! {
+    /// Which fields of a [`Header`] are valid.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct HeaderFlags: u32 {
         /// Required in every DDS file
@@ -349,6 +372,7 @@ bitflags! {
 }
 
 bitflags! {
+    /// `dwCaps`: how complex the stored surfaces are.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Caps: u32 {
         /// Optional; Must be used on any file that contains more than one surface
@@ -362,6 +386,7 @@ bitflags! {
 }
 
 bitflags! {
+    /// `dwCaps2`: cubemap faces and volume textures.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Caps2: u32 {
         /// Required for a cube map

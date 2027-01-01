@@ -33,15 +33,22 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum CubemapFace {
+    /// +X.
     PositiveX = 0,
+    /// -X.
     NegativeX = 1,
+    /// +Y.
     PositiveY = 2,
+    /// -Y.
     NegativeY = 3,
+    /// +Z.
     PositiveZ = 4,
+    /// -Z.
     NegativeZ = 5,
 }
 
 impl CubemapFace {
+    /// All six faces, in file order.
     pub const ALL: [CubemapFace; 6] = [
         CubemapFace::PositiveX,
         CubemapFace::NegativeX,
@@ -51,6 +58,7 @@ impl CubemapFace {
         CubemapFace::NegativeZ,
     ];
 
+    /// The face with this index, 0 to 5.
     pub fn from_index(index: u32) -> Result<CubemapFace, Error> {
         match index {
             0 => Ok(CubemapFace::PositiveX),
@@ -63,6 +71,7 @@ impl CubemapFace {
         }
     }
 
+    /// The index of this face in the file, 0 to 5.
     pub fn index(self) -> u32 {
         self as u32
     }
@@ -75,16 +84,21 @@ impl CubemapFace {
 /// - `face` — cubemap face 0..5 ([`CubemapFace`]); must be `0` for non-cubemaps
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SubresourceId {
+    /// Mip level; 0 is the largest.
     pub mip: u32,
+    /// Array layer, or cube index for cubemaps.
     pub layer: u32,
+    /// Cubemap face, 0 to 5; 0 for everything else.
     pub face: u32,
 }
 
 impl SubresourceId {
+    /// A subresource by its three indices.
     pub const fn new(mip: u32, layer: u32, face: u32) -> Self {
         Self { mip, layer, face }
     }
 
+    /// A mip level of an array layer, for textures that are not cubemaps.
     pub const fn mip_layer(mip: u32, layer: u32) -> Self {
         Self {
             mip,
@@ -93,6 +107,7 @@ impl SubresourceId {
         }
     }
 
+    /// A mip level of one face of a cube.
     pub const fn cubemap(mip: u32, layer: u32, face: CubemapFace) -> Self {
         Self {
             mip,
@@ -106,10 +121,15 @@ impl SubresourceId {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct SurfaceView<'a> {
+    /// Which subresource this is.
     pub id: SubresourceId,
+    /// Width of this mip level in pixels.
     pub width: u32,
+    /// Height of this mip level in pixels.
     pub height: u32,
+    /// Depth of this mip level, or 1.
     pub depth: u32,
+    /// The bytes as stored: rows of pixels or blocks, slice after slice.
     pub data: &'a [u8],
 }
 
@@ -185,12 +205,11 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     /// Byte range of one subresource inside [`DdsBase::data`](crate::DdsBase::data).
     pub fn subresource_range(&self, id: SubresourceId) -> Result<Range<usize>, Error> {
         let (offset, size) = self.subresource_offset_and_size(id)?;
-        let start = offset as usize;
-        let end = start.checked_add(size as usize).ok_or(Error::OutOfBounds)?;
-        if end > self.data.as_ref().len() {
+        let range = crate::byte_range(offset, size)?;
+        if range.end > self.data.as_ref().len() {
             return Err(Error::TruncatedData);
         }
-        Ok(start..end)
+        Ok(range)
     }
 
     /// Borrowed view of one subresource.
@@ -222,13 +241,13 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         self.validate_subresource_id(id0)?;
         let physical = self.physical_slice_index(id0)?;
         let array_stride = self.get_array_stride()?;
-        let base = physical
+        let base = u64::from(physical)
             .checked_mul(array_stride)
             .ok_or(Error::OutOfBounds)?;
         let mut current = self
             .get_main_texture_size()
             .ok_or(Error::UnsupportedFormat)?;
-        let min_size = self.get_min_mipmap_size_in_bytes();
+        let min_size = u64::from(self.get_min_mipmap_size_in_bytes());
         let mut offset = base;
         let data_len = self.data.as_ref().len();
         let exact = self.has_exact_mip_chain();
@@ -237,14 +256,11 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         }
         let mut out = Vec::with_capacity(levels as usize);
         for level in 0..levels {
-            let start = offset as usize;
-            let end = start
-                .checked_add(current as usize)
-                .ok_or(Error::OutOfBounds)?;
-            if end > data_len {
+            let range = crate::byte_range(offset, current)?;
+            if range.end > data_len {
                 return Err(Error::TruncatedData);
             }
-            out.push(start..end);
+            out.push(range);
             offset = offset.checked_add(current).ok_or(Error::OutOfBounds)?;
             if exact {
                 current = self
@@ -260,14 +276,14 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         Ok(out)
     }
 
-    fn subresource_offset_and_size(&self, id: SubresourceId) -> Result<(u32, u32), Error> {
+    fn subresource_offset_and_size(&self, id: SubresourceId) -> Result<(u64, u64), Error> {
         self.validate_subresource_id(id)?;
 
         let physical = self.physical_slice_index(id)?;
         let array_stride = self.get_array_stride()?;
         let (mip_offset, mip_size) = self.mip_offset_and_size_in_chain(id.mip)?;
 
-        let offset = physical
+        let offset = u64::from(physical)
             .checked_mul(array_stride)
             .and_then(|base| base.checked_add(mip_offset))
             .ok_or(Error::OutOfBounds)?;
@@ -304,22 +320,21 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     }
 
     /// Mip offset/size within one physical slice, matching [`Dds::get_array_stride`]'s chain.
-    fn mip_offset_and_size_in_chain(&self, mip: u32) -> Result<(u32, u32), Error> {
+    fn mip_offset_and_size_in_chain(&self, mip: u32) -> Result<(u64, u64), Error> {
         let levels = self.get_num_mipmap_levels();
         if mip >= levels {
             return Err(Error::OutOfBounds);
         }
         if self.has_exact_mip_chain() {
             let offset = self.exact_chain_size(mip).ok_or(Error::UnsupportedFormat)?;
-            let offset = u32::try_from(offset).map_err(|_| Error::OutOfBounds)?;
             let size = self.exact_mip_size(mip).ok_or(Error::UnsupportedFormat)?;
             return Ok((offset, size));
         }
         let mut current = self
             .get_main_texture_size()
             .ok_or(Error::UnsupportedFormat)?;
-        let min_size = self.get_min_mipmap_size_in_bytes();
-        let mut offset = 0_u32;
+        let min_size = u64::from(self.get_min_mipmap_size_in_bytes());
+        let mut offset = 0_u64;
         for level in 0..levels {
             if level == mip {
                 return Ok((offset, current));
@@ -355,9 +370,14 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> DdsBase<D> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct SurfaceViewMut<'a> {
+    /// Which subresource this is.
     pub id: SubresourceId,
+    /// Width of this mip level in pixels.
     pub width: u32,
+    /// Height of this mip level in pixels.
     pub height: u32,
+    /// Depth of this mip level, or 1.
     pub depth: u32,
+    /// The bytes as stored: rows of pixels or blocks, slice after slice.
     pub data: &'a mut [u8],
 }

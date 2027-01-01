@@ -294,12 +294,7 @@ fn solid_color_bc7_high_psnr() {
 
 #[test]
 fn image_rgba8_encode_helper() {
-    let img = ImageRgba8 {
-        width: 8,
-        height: 8,
-        depth: 1,
-        pixels: fill_for_content(DecodeContent::Bc3, 8, 8, 1, 1),
-    };
+    let img = ImageRgba8::new(8, 8, 1, fill_for_content(DecodeContent::Bc3, 8, 8, 1, 1));
     let dds = img.encode_dds(DecodeContent::Bc3).unwrap();
     let back = dds.decode_rgba8(SubresourceId::mip_layer(0, 0)).unwrap();
     assert!(psnr_channels(&back.pixels, &img.pixels, &[0, 1, 2, 3]).unwrap() >= 18.0);

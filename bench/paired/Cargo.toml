@@ -11,7 +11,7 @@ description = "This checkout vs a published rusty_dds, alternating in one proces
 [dependencies]
 rusty_dds = { path = "../..", default-features = false, features = ["decode", "encode", "simd"] }
 # The release to compare with.
-rusty_dds_ref = { package = "rusty_dds", version = "=0.11.6", default-features = false, features = ["decode", "encode", "simd"] }
+rusty_dds_ref = { package = "rusty_dds", version = "=0.11.7", default-features = false, features = ["decode", "encode", "simd"] }
 
 [profile.release]
 debug = false

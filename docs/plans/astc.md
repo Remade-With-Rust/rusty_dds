@@ -210,7 +210,7 @@ LDR and HDR profiles; all 2D footprints (3D optional); sRGB and linear LDR decod
 
 - `decode_rgb9e5` output.
 - LZ-RDO for ASTC (astcenc's `-rdo-lambda`). Possible later; rusty_dds already has an `Rdo` type for BCn.
-- KTX2 BasisLZ/UASTC transcoding. Zstandard/ZLIB supercompression is deferred (section 12).
+- KTX2 BasisLZ/UASTC transcoding. Zstandard and ZLIB supercompression are read behind the features `ktx2-zstd` and `ktx2-zlib`.
 - A GPU decode path.
 - Matching astcenc's encoder output bytes. Only its **decoder** output is matched bit-for-bit.
 - Making the whole of rusty_dds `no_std`. The ASTC core is written to `core` + `alloc` only (section 3.5).

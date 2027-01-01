@@ -22,16 +22,22 @@
 
 use std::fmt;
 
+/// What can go wrong when reading, decoding, encoding or planning an upload.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    Fmt(fmt::Error),
+    /// Reading or writing failed.
     Io(std::io::Error),
-    General(String),
+    /// The data does not start with the magic number of the format.
     BadMagicNumber,
+    /// A header field or an argument has an impossible value; the text names it.
     InvalidField(String),
+    /// The data ends before the header does.
     ShortFile,
+    /// This operation does not exist for this format.
     UnsupportedFormat,
+    /// The mip level, layer, face or size does not exist, or is larger than this
+    /// machine can address.
     OutOfBounds,
     /// Payload is shorter than the layout implied by the headers.
     TruncatedData,
@@ -39,7 +45,9 @@ pub enum Error {
     /// (see [`crate::Dds::read_limited`]). `at_least` is a lower bound: the
     /// read stops at the budget rather than measuring the whole stream.
     SizeLimitExceeded {
+        /// The limit the caller gave, in bytes.
         limit: usize,
+        /// Bytes seen before reading stopped.
         at_least: usize,
     },
 }
@@ -47,9 +55,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Error::Fmt(ref e) => write!(f, "{}", e),
             Error::Io(ref e) => write!(f, "{}", e),
-            Error::General(ref s) => write!(f, "General Error: {}", s),
             Error::BadMagicNumber => write!(f, "Bad Magic Number"),
             Error::InvalidField(ref s) => write!(f, "Invalid Field: {}", s),
             Error::ShortFile => write!(f, "File is cut short"),
@@ -71,33 +77,14 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match *self {
-            Error::Fmt(ref e) => Some(e),
             Error::Io(ref e) => Some(e),
             _ => None,
         }
     }
 }
 
-impl From<fmt::Error> for Error {
-    fn from(e: fmt::Error) -> Error {
-        Error::Fmt(e)
-    }
-}
-
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Error {
         Error::Io(e)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(s: &str) -> Error {
-        Error::General(s.to_owned())
-    }
-}
-
-impl From<String> for Error {
-    fn from(s: String) -> Error {
-        Error::General(s)
     }
 }

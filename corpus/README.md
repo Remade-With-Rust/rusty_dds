@@ -1,6 +1,6 @@
-# Proxy cook corpus (CC0)
+# Test textures (CC0)
 
-Real PBR maps for encode speed/quality vs DirectXTex — **not** Star Citizen / Cry assets.
+Real PBR maps for comparing speed and quality with DirectXTex.
 
 | Source | License | Notes |
 |--------|---------|-------|
@@ -48,12 +48,19 @@ Requires network. Re-running skips files that already exist.
 
 ## Harvest vs DirectXTex
 
+Needs the DirectXTex test programs, which are kept out of this repository so that it stays pure Rust
+([tools/README.md](../tools/README.md)).
+
 ```bash
 python corpus/fetch_ambientcg.py
-cargo run --release --example harvest_corpus_vs_dxtex
+
+cargo run --release --example harvest_corpus_vs_dxtex                    # as shipped
+cargo run --release --example harvest_corpus_vs_dxtex -- --one-core      # both on one core
+cargo run --release --example harvest_corpus_decode_vs_dxtex
+cargo run --release --example harvest_corpus_decode_vs_dxtex -- --one-core
 ```
 
-Writes `docs/artifacts/corpus-vs-directxtex.{json,md}` (encode µs + round-trip PSNR).
+Writes `corpus-vs-directxtex*` and `decode-vs-baselines*` in `docs/artifacts/`.
 
 ## Real .tif / CryTIF corpora (encoder campaign, gitignored)
 

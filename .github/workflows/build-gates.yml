@@ -1,7 +1,12 @@
 # Build gates the portfolio harness does not cover (it runs `cargo test` on
 # stable with default features). Plan: docs/plans/astc.md, gates DC6/DC7.
 #
-# - msrv:      the library builds on its declared rust-version (1.73).
+# - msrv:      the library builds on the Rust versions docs/stability.md names:
+#              1.73, 1.75 with ktx2-zlib, 1.85 with ktx2-zstd.
+# - features:  every supported feature combination builds.
+# - semver:    no accidental API break against the latest published release.
+# - deny:      known vulnerabilities, licenses and sources of dependencies.
+# - docs:      every public item is documented and no doc link is broken.
 # - no-simd:   without `simd` the crate is `forbid(unsafe_code)`; it must build.
 # - wasm32:    pure Rust, no C: the decode/encode/astc surface builds for
 #              wasm32-unknown-unknown.
@@ -25,11 +30,18 @@ permissions:
 jobs:
   msrv:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rust: "1.73", features: "astc" }
+          - { rust: "1.75", features: "astc,ktx2-zlib" }
+          - { rust: "1.85", features: "astc,ktx2-zlib,ktx2-zstd" }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.73"
+          toolchain: ${{ matrix.rust }}
       # The lockfile (v4) and the dev-dependencies need a newer cargo; the MSRV
       # promise is for the library, so build it from a manifest without them.
       - name: Library-only manifest
@@ -39,7 +51,52 @@ jobs:
           open('Cargo.toml', 'w', encoding='utf-8').write(s[:s.index('[dev-dependencies]')])
           PY
           rm -f Cargo.lock
-      - run: cargo build --lib --features astc
+      - run: cargo build --lib --features ${{ matrix.features }}
+
+  features:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+      - run: |
+          for f in "" decode encode decode,encode decode,simd encode,simd \
+                   decode,astc decode,encode,astc decode,encode,simd,astc \
+                   decode,astc,ktx2-zlib decode,astc,ktx2-zstd; do
+            echo "== [$f]"
+            cargo check --lib --no-default-features --features "$f"
+          done
+
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: obi1kenobi/cargo-semver-checks-action@v2.10
+        with:
+          # Without the `__` features, which are not part of the API.
+          feature-group: default-features
+          features: ktx2-zlib,ktx2-zstd
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+
+  docs:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+      - run: cargo doc --no-deps --lib --features ktx2-zlib,ktx2-zstd
+      - run: cargo test --doc --features ktx2-zlib,ktx2-zstd
 
   no-simd:
     runs-on: ubuntu-latest
@@ -65,14 +122,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release --lib astc
 
-  # EC3: the frozen ASTC encoder hashes must hold on aarch64 and wasm32 too
-  # (no floating-point divergence across targets).
+  # EC3: the frozen encoder hashes (BCn and ASTC) must hold on aarch64 and
+  # wasm32 too: no floating-point divergence, and no threads where there are
+  # none (0.11 panicked on wasm32 for images of 512 blocks and more).
   determinism-aarch64:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --test astc_determinism
+      - run: cargo test --release --test astc_determinism --test encode_determinism
       # NEON twins of the ASTC decoder against their scalar oracles.
       - run: cargo test --release --lib astc
 
@@ -93,7 +151,7 @@ jobs:
       - run: |
           export PATH="$HOME/.wasmtime/bin:$PATH"
           wasmtime --version
-          CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --release --target wasm32-wasip1 --no-default-features --features decode,encode,astc --test astc_determinism
+          CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --release --target wasm32-wasip1 --no-default-features --features decode,encode,astc --test astc_determinism --test encode_determinism
 
   clippy:
     runs-on: ubuntu-latest

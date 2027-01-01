@@ -6,6 +6,9 @@
 //! cargo bench --bench decode_ab
 //! ```
 
+#[path = "../tests/common/reference.rs"]
+mod reference;
+
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use rusty_dds::*;
 use std::hint::black_box;

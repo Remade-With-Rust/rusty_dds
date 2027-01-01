@@ -31,10 +31,15 @@ use crate::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AstcPreset {
+    /// Least work, lowest quality.
     Fastest,
+    /// A good choice while developing.
     Fast,
+    /// The default.
     Medium,
+    /// For final textures.
     Thorough,
+    /// Tries almost everything; very slow.
     Exhaustive,
 }
 
@@ -42,9 +47,11 @@ pub enum AstcPreset {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct AstcEncodeOptions {
+    /// Block size.
     pub footprint: AstcFootprint,
     /// `LdrSrgb` or `Ldr`. HDR profiles return [`Error::UnsupportedFormat`].
     pub profile: AstcProfile,
+    /// Speed against quality.
     pub preset: AstcPreset,
     /// Optimise for the `decode_unorm8` rounding rule (astcenc's
     /// `-decode_unorm8`). Default false: optimise the 16-bit interpolated
@@ -65,14 +72,17 @@ impl AstcEncodeOptions {
             channel_weights: [1.0; 4],
         }
     }
+    /// Set [`Self::preset`].
     pub const fn with_preset(mut self, preset: AstcPreset) -> Self {
         self.preset = preset;
         self
     }
+    /// Set [`Self::decode_unorm8`].
     pub const fn with_decode_unorm8(mut self, on: bool) -> Self {
         self.decode_unorm8 = on;
         self
     }
+    /// Set [`Self::channel_weights`].
     pub const fn with_channel_weights(mut self, w: [f32; 4]) -> Self {
         self.channel_weights = w;
         self
@@ -82,9 +92,9 @@ impl AstcEncodeOptions {
 pub(crate) fn params(p: AstcPreset) -> Params {
     #[allow(unused_mut)]
     let mut prm = preset_params(p);
-    // DEVELOPMENT ONLY (feature `tuning`): sweep the search limits through
+    // DEVELOPMENT ONLY (feature `__tuning`): sweep the search limits through
     // RUSTY_DDS_ASTC_* environment variables. A shipped build never reads them.
-    #[cfg(feature = "tuning")]
+    #[cfg(feature = "__tuning")]
     {
         let get = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
         if let Some(v) = get("RUSTY_DDS_ASTC_PARTS") {

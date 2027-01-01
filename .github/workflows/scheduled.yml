@@ -1,0 +1,66 @@
+# Checks that find problems without anyone changing the code.
+#
+# - fuzz:  every target for 40 minutes, continuing from the inputs earlier runs
+#          found. A crash fails the job and keeps the input as an artifact.
+# - deny:  a dependency can become vulnerable after it was merged.
+
+name: scheduled
+
+on:
+  # A change to the targets or to this file is tried out before it is merged.
+  pull_request:
+    paths: ["fuzz/**", ".github/workflows/scheduled.yml"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per fuzz target"
+        default: "2400"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse, read_limited, encode_roundtrip, astc_decode, astc_container, astc_encode_roundtrip]
+    env:
+      SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '2400' }}
+    steps:
+      - uses: actions/checkout@v7
+      # Pinned: cargo-fuzz needs nightly, and a broken nightly is not a finding.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-05
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+      - name: Seed from the test files
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}"
+          case "${{ matrix.target }}" in
+            parse|read_limited|astc_container)
+              find tests/fixtures -type f -size -256k -exec cp {} "fuzz/corpus/${{ matrix.target }}/" \; ;;
+          esac
+      - run: |
+          cargo fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096 -timeout=30
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5

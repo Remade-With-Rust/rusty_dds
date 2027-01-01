@@ -65,12 +65,11 @@ subject matter, and no Microsoft code is included here.
 | `bcdec_rs` | MIT | BCn/BC6H decode core (optional, `decode` feature) |
 | `bitflags` | MIT OR Apache-2.0 | header flag types |
 | `byteorder` | MIT OR Unlicense | container field I/O |
-| `enum-primitive-derive` | MIT | format enum conversions |
-| `num-traits` | MIT OR Apache-2.0 | numeric traits |
+| `rusty_zlib` | Zlib | KTX 2.0 zlib (optional, `ktx2-zlib` feature) |
 
 Development and benchmarking only — never linked into a consumer's build:
-`criterion`, `ddsfile` (parse A/B peer), `serde_json`, `tiff`, `png`,
-`miniz_oxide` (RDO rate metric), `eframe`/`rfd` (demo viewer).
+`criterion`, `ddsfile` (parse A/B peer), `serde_json`, `rusty_tiff`, `rusty_png`,
+`rusty_zlib` (RDO rate metric), `eframe`/`rfd` (demo viewer).
 
 ---
 

@@ -5,7 +5,7 @@
 //! 8-bit and half-float output, void-extent blocks, and every illegal encoding
 //! mapped to the reference error colour. The output is bit-exact with ARM
 //! astcenc 5.7.1 in each of the six (profile x output type) cells; see
-//! [`reference`] for the rules.
+//! [`mod@reference`] for the rules.
 //!
 //! The output type selects the decode mode, as in astcenc: 8-bit output is
 //! `decode_unorm8` (top 8 bits of the interpolated value), half-float output
@@ -54,6 +54,7 @@ mod texel;
 
 #[cfg(any(test, feature = "__astc_internals"))]
 #[doc(hidden)]
+#[allow(missing_docs)]
 pub mod testgen;
 #[cfg(test)]
 mod tests;
@@ -83,9 +84,13 @@ use crate::{Error, ImageRgba8, ImageRgbaF32};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AstcProfile {
+    /// sRGB colours, 8 bits per channel.
     LdrSrgb,
+    /// Linear colours, 8 bits per channel.
     Ldr,
+    /// Floating-point colours, ordinary alpha.
     HdrRgbLdrA,
+    /// Floating-point colours and alpha.
     Hdr,
 }
 
@@ -108,7 +113,9 @@ pub enum AstcBlockStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct AstcDecodeReport {
+    /// Blocks decoded.
     pub blocks: u64,
+    /// Blocks with an illegal encoding, decoded to the error colour.
     pub illegal_blocks: u64,
     /// Blocks with an HDR endpoint mode or HDR void-extent decoded under an
     /// LDR profile.
@@ -121,6 +128,7 @@ decode::surface_api!(decode::Fast);
 /// `tools/astc-harness`. Not a stable API: the feature is dev-only.
 #[cfg(feature = "__astc_internals")]
 #[doc(hidden)]
+#[allow(missing_docs)]
 pub mod internals {
     pub use super::block_mode::{check, classify, GridIllegal, GridMode, ModeClass};
     pub use super::cem::{
@@ -152,6 +160,7 @@ pub enum AstcBlockKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AstcBlockInfo {
+    /// What kind of block it is.
     pub kind: AstcBlockKind,
     /// The raw 11-bit block mode.
     pub block_mode: u16,
@@ -159,12 +168,15 @@ pub struct AstcBlockInfo {
     pub weight_grid: [u8; 3],
     /// Levels of the weight range (2..=32) and of the colour range (6..=256).
     pub weight_levels: u16,
+    /// Levels of the colour range.
     pub color_levels: u16,
+    /// Number of partitions, 1 to 4 (0 for non-normal blocks).
     pub partitions: u8,
     /// 10-bit partition pattern index (0 for one partition).
     pub partition_seed: u16,
     /// Colour endpoint mode per partition (only the first `partitions` are meaningful).
     pub endpoint_modes: [u8; 4],
+    /// Whether one channel has a weight plane of its own.
     pub dual_plane: bool,
     /// The channel on the second weight plane (meaningful when `dual_plane`).
     pub dual_plane_channel: u8,

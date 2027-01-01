@@ -118,8 +118,9 @@ writes `_UNORM` and `_UNORM_SRGB` only. ASTC mip chains are sized exactly from
 each level's block grid.
 
 **KTX 2.0 supercompression.** Scheme 0 is read and written. Zstandard
-(scheme 2) is read through `astc::ktx::ktx2_inflate` behind the optional
-`ktx2-zstd` feature (pure-Rust `rusty_zstd`; that feature needs Rust 1.85).
+(scheme 2) and zlib (scheme 3) are read through `astc::ktx::ktx2_inflate`, each
+behind an optional feature: `ktx2-zstd` (pure-Rust `rusty_zstd`, needs Rust 1.85)
+and `ktx2-zlib` (pure-Rust `rusty_zlib`, needs Rust 1.75).
 BasisLZ/UASTC transcoding is out of scope.
 
 ## Explicitly unsupported (today)
@@ -157,5 +158,6 @@ header whose declared geometry cannot exist yields `UnsupportedFormat` or
 | `simd` | ✅ | AVX2 encode kernels; byte-identical output. Off ⇒ `forbid(unsafe_code)` |
 | `astc` | ✅ | `rusty_dds::astc`: ASTC decode (with `decode`), encode (with `encode`), `.astc` / KTX 1.0 / KTX 2.0 containers, ASTC inside DDS. Pure Rust, no extra dependency |
 | `ktx2-zstd` | ❌ | Zstandard-supercompressed KTX 2.0 (`astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zstd`; raises the MSRV to 1.85 |
-| `tuning` | ❌ | **Development only.** Re-opens the frozen encoder constants (BCn and the ASTC search limits) to `RUSTY_DDS_*` environment overrides. Never enable in a shipped build — encoder output would stop being a pure function of its inputs. |
+| `ktx2-zlib` | ❌ | zlib-supercompressed KTX 2.0 (`astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zlib`; raises the MSRV to 1.75 |
+| `__tuning` | ❌ | **Development only.** Re-opens the frozen encoder constants (BCn and the ASTC search limits) to `RUSTY_DDS_*` environment overrides. Never enable in a shipped build — encoder output would stop being a pure function of its inputs. |
 | _(none)_ | — | container + surfaces + `UploadPlan` + `decode_content()` classification |

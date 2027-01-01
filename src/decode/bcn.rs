@@ -7,6 +7,7 @@
 //! - BC7: `std::thread` strip parallelism when the block count is large enough
 
 use crate::error::Error;
+use crate::workers;
 
 // One name for the BC7 two-pixel interpolation kernels, resolved per
 // architecture: SSE2 on x86-64, NEON on aarch64 (inline-exe §5.3 stage 1 —
@@ -1387,43 +1388,14 @@ fn decode_bc7_parallel(
     blocks_x: usize,
     blocks_y: usize,
 ) {
+    // Each worker owns a band of whole block rows. The last one is short when
+    // the surface ends mid-block.
+    let ranges = workers::split(blocks_y, workers::cores() * 4);
     let pitch = out_w * 4;
-    // `available_parallelism` is a syscall; it cannot usefully change within a
-    // process, and this used to run on every decode call.
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    });
-    let workers = cores.clamp(1, blocks_y);
-
-    // Split block-rows across workers; each owns a disjoint 4-scanline strip band.
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(workers);
-    let base = blocks_y / workers;
-    let extra = blocks_y % workers;
-    let mut start = 0;
-    for w in 0..workers {
-        let len = base + usize::from(w < extra);
-        ranges.push((start, start + len));
-        start += len;
-    }
-
-    std::thread::scope(|s| {
-        let mut rest = out;
-        for &(by0, by1) in &ranges {
-            // The last band is short when the surface ends mid-block; every
-            // band is a whole number of output ROWS, so the split is exact.
-            let row0 = by0 * 4;
-            let row1 = (by1 * 4).min(out_h);
-            let band_h = row1 - row0;
-            let (band, tail) = rest.split_at_mut(band_h * pitch);
-            rest = tail;
-            s.spawn(move || {
-                decode_bc7_rows(data, band, out_w, band_h, blocks_x, by0, by1);
-            });
-        }
-        debug_assert!(rest.is_empty());
+    let jobs = workers::bands(out, &ranges, pitch * 4);
+    workers::run(jobs, |(by0, by1, band)| {
+        let band_h = (by1 * 4).min(out_h) - by0 * 4;
+        decode_bc7_rows(data, band, out_w, band_h, blocks_x, by0, by1);
     });
 }
 

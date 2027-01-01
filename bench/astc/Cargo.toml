@@ -12,7 +12,7 @@ description = "rusty_dds ASTC decode vs astc-decode 0.3.1 and texture2ddecoder 0
 rusty_dds = { path = "../..", default-features = false, features = ["decode", "encode", "astc", "simd"] }
 astc-decode = "=0.3.1"
 texture2ddecoder = "=0.1.2"
-png = "0.18"
+png = { package = "rusty_png", version = "0.3.3" }
 # House rule: every bench binary runs under rusty_alloc (the shipping allocator).
 rusty_alloc-api = "2.8.0"
 
@@ -23,8 +23,8 @@ libc = "0.2"
 debug = 1
 
 [features]
-# Dev-only: RUSTY_DDS_ASTC_* search-limit overrides (rusty_dds `tuning`).
-tuning = ["rusty_dds/tuning"]
+# Dev-only: RUSTY_DDS_ASTC_* search-limit overrides (rusty_dds `__tuning`).
+tuning = ["rusty_dds/__tuning"]
 # Dev-only: expose the decoder stages for parse-only timing.
 internals = ["rusty_dds/__astc_internals"]
 # KTX 2.0 zstd inflate in `--ir-container`.

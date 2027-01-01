@@ -354,7 +354,7 @@ fn video_layouts_match_directxtex_rules() {
             assert_eq!(ours(&d, 0, 0), want, "{label}");
             assert_eq!(
                 d.get_main_texture_size(),
-                Some(want[0].1 as u32),
+                Some(want[0].1 as u64),
                 "{label}: main size"
             );
             let back = Dds::read(Cursor::new(bytes(&d))).unwrap();

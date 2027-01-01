@@ -176,12 +176,7 @@ fn apis_fail_closed_across_domains() {
     assert!(hdr.decode_rgba8(SubresourceId::mip_layer(0, 0)).is_err());
     // …but the f32 API now takes LDR content too (rusty_dds#2), as an exact
     // widen of the 8-bit decode.
-    let img = ImageRgba8 {
-        width: 8,
-        height: 8,
-        depth: 1,
-        pixels: vec![128; 8 * 8 * 4],
-    };
+    let img = ImageRgba8::new(8, 8, 1, vec![128; 8 * 8 * 4]);
     let ldr = img.encode_dds(DecodeContent::Bc7).expect("encode bc7");
     let id = SubresourceId::mip_layer(0, 0);
     let wide = ldr.decode_rgba_f32(id).expect("f32 decode of bc7");

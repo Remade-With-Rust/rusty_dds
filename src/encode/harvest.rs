@@ -1,12 +1,12 @@
 //! Observe-only BC4/5 refine harvest — **development scaffolding**.
 //!
-//! Compiled out entirely unless the non-default `tuning` feature is on, so a
+//! Compiled out entirely unless the non-default `__tuning` feature is on, so a
 //! shipped build has no environment reads, no file handles and no branches on
 //! this path. With the feature on, set `RUSTY_DDS_BC45_REFINE_HARVEST=<csv path>`
 //! before encode; each row is a block that reached neighborhood search after LS.
 //! Decisions are unchanged either way — this only observes.
 
-#[cfg(not(feature = "tuning"))]
+#[cfg(not(feature = "__tuning"))]
 mod imp {
     #[inline(always)]
     pub fn enabled() -> bool {
@@ -31,7 +31,7 @@ mod imp {
     }
 }
 
-#[cfg(feature = "tuning")]
+#[cfg(feature = "__tuning")]
 mod imp {
     use std::fs::OpenOptions;
     use std::io::Write;

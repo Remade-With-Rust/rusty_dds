@@ -1,6 +1,6 @@
 # Paired release benchmark
 
-Times this checkout against a published `rusty_dds` (0.11.6, set in `Cargo.toml`) in one process.
+Times this checkout against a published `rusty_dds` (0.11.7, set in `Cargo.toml`) in one process.
 
 ```sh
 cargo run --release --manifest-path bench/paired/Cargo.toml          # one core

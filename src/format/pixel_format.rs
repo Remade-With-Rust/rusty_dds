@@ -26,7 +26,8 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::fmt;
 use std::io::{Read, Write};
 
-#[derive(Clone)]
+/// The `DDS_PIXELFORMAT` structure: the pre-DX10 way to say what the pixels are.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PixelFormat {
     /// Size of this structure in bytes; set to 32
     pub size: u32,
@@ -59,6 +60,7 @@ pub struct PixelFormat {
 }
 
 impl PixelFormat {
+    /// Reads the 32-byte structure.
     pub fn read<R: Read>(mut r: R) -> Result<PixelFormat, Error> {
         let size = r.read_u32::<LittleEndian>()?;
         if size != 32 {
@@ -120,6 +122,7 @@ impl PixelFormat {
         })
     }
 
+    /// Writes the 32-byte structure.
     pub fn write<W: Write>(&self, w: &mut W) -> Result<(), Error> {
         w.write_u32::<LittleEndian>(self.size)?;
         w.write_u32::<LittleEndian>(self.flags.bits())?;
@@ -214,6 +217,7 @@ impl From<DxgiFormat> for PixelFormat {
 }
 
 bitflags! {
+    /// Which fields of a [`PixelFormat`] are valid.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct PixelFormatFlags: u32 {
         /// Texture contains alpha data.
@@ -231,65 +235,97 @@ bitflags! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A four-character code, or for some float and 16-bit formats a D3D format
+/// number, as the `u32` in the file.
+///
+/// ```
+/// use rusty_dds::FourCC;
+/// assert_eq!(FourCC::DXT1, u32::from_le_bytes(*b"DXT1"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FourCC(pub u32);
 
-// generate little-endian u32 from 4 bytes
-// rust is not ready for this yet
-/*
-macro_rules! u32_code {
-    ($w:expr) => {
-        ((($w[0] as u32) <<  0) |
-         (($w[1] as u32) <<  8) |
-         (($w[2] as u32) << 16) |
-         (($w[3] as u32) << 24) |
-         ((*$w as [u8; 4])[0] as u32 * 0))
-    }
-}
- */
-
 impl FourCC {
+    /// No code.
     pub const NONE: u32 = 0;
 
     // D3D formats
-    pub const DXT1: u32 = 0x31545844; //u32_code!(b"DXT1");
-    pub const DXT2: u32 = 0x32545844; //u32_code!(b"DXT2");
-    pub const DXT3: u32 = 0x33545844; //u32_code!(b"DXT3");
-    pub const DXT4: u32 = 0x34545844; //u32_code!(b"DXT4");
-    pub const DXT5: u32 = 0x35545844; //u32_code!(b"DXT5");
-    pub const R8G8_B8G8: u32 = 0x47424752; //u32_code!(b"RGBG");
-    pub const G8R8_G8B8: u32 = 0x42475247; //u32_code!(b"GRGB");
+    /// `"DXT1"`: BC1.
+    pub const DXT1: u32 = 0x31545844;
+    /// `"DXT2"`: BC2 with premultiplied alpha.
+    pub const DXT2: u32 = 0x32545844;
+    /// `"DXT3"`: BC2.
+    pub const DXT3: u32 = 0x33545844;
+    /// `"DXT4"`: BC3 with premultiplied alpha.
+    pub const DXT4: u32 = 0x34545844;
+    /// `"DXT5"`: BC3.
+    pub const DXT5: u32 = 0x35545844;
+    /// `"RGBG"`: `R8G8_B8G8`.
+    pub const R8G8_B8G8: u32 = 0x47424752;
+    /// `"GRGB"`: `G8R8_G8B8`.
+    pub const G8R8_G8B8: u32 = 0x42475247;
+    /// D3D format number 36: `A16B16G16R16`.
     pub const A16B16G16R16: u32 = 36;
+    /// D3D format number 110: `Q16W16V16U16`.
     pub const Q16W16V16U16: u32 = 110;
+    /// D3D format number 111: `R16F`.
     pub const R16F: u32 = 111;
+    /// D3D format number 112: `G16R16F`.
     pub const G16R16F: u32 = 112;
+    /// D3D format number 113: `A16B16G16R16F`.
     pub const A16B16G16R16F: u32 = 113;
+    /// D3D format number 114: `R32F`.
     pub const R32F: u32 = 114;
+    /// D3D format number 115: `G32R32F`.
     pub const G32R32F: u32 = 115;
+    /// D3D format number 116: `A32B32G32R32F`.
     pub const A32B32G32R32F: u32 = 116;
-    pub const UYVY: u32 = 0x59565955; //u32_code!(b"UYVY");
-    pub const YUY2: u32 = 0x32595559; //u32_code!(b"YUY2");
+    /// `"UYVY"`: packed 4:2:2 YUV.
+    pub const UYVY: u32 = 0x59565955;
+    /// `"YUY2"`: packed 4:2:2 YUV.
+    pub const YUY2: u32 = 0x32595559;
+    /// D3D format number 117: `D3DFMT_CxV8U8`.
     pub const CXV8U8: u32 = 117;
-    pub const ATI1: u32 = 0x31495441; //u32_code!(b"ATI1"); // BC4 unorm
-    pub const ATI2: u32 = 0x32495441; //u32_code!(b"ATI2"); // BC5 unorm
-    pub const DX10: u32 = 0x30315844; //u32_code!(b"DX10");
+    /// `"ATI1"`: BC4 unsigned.
+    pub const ATI1: u32 = 0x31495441;
+    /// `"ATI2"`: BC5 unsigned.
+    pub const ATI2: u32 = 0x32495441;
+    /// `"DX10"`: the format is in the DX10 header.
+    pub const DX10: u32 = 0x30315844;
 
     // DXGI formats (different names, often for same things)
-    pub const BC1_UNORM: u32 = 0x31545844; //u32_code!(b"DXT1");
-    pub const BC2_UNORM: u32 = 0x33545844; //u32_code!(b"DXT3");
-    pub const BC3_UNORM: u32 = 0x35545844; //u32_code!(b"DXT5");
-    pub const BC4_UNORM: u32 = 0x55344342; //u32_code!(b"BC4U");
-    pub const BC4_SNORM: u32 = 0x53344342; //u32_code!(b"BC4S");
-    pub const BC5_UNORM: u32 = 0x32495441; //u32_code!(b"ATI2");
-    pub const BC5_SNORM: u32 = 0x53354342; //u32_code!(b"BC5S");
-    pub const R8G8_B8G8_UNORM: u32 = 0x47424752; //u32_code!(b"RGBG");
-    pub const G8R8_G8B8_UNORM: u32 = 0x42475247; //u32_code!(b"GRGB");
+    /// `"DXT1"`: BC1.
+    pub const BC1_UNORM: u32 = 0x31545844;
+    /// `"DXT3"`: BC2.
+    pub const BC2_UNORM: u32 = 0x33545844;
+    /// `"DXT5"`: BC3.
+    pub const BC3_UNORM: u32 = 0x35545844;
+    /// `"BC4U"`: BC4 unsigned.
+    pub const BC4_UNORM: u32 = 0x55344342;
+    /// `"BC4S"`: BC4 signed.
+    pub const BC4_SNORM: u32 = 0x53344342;
+    /// `"ATI2"`: BC5 unsigned.
+    pub const BC5_UNORM: u32 = 0x32495441;
+    /// `"BC5S"`: BC5 signed.
+    pub const BC5_SNORM: u32 = 0x53354342;
+    /// `"RGBG"`: `R8G8_B8G8_UNORM`.
+    pub const R8G8_B8G8_UNORM: u32 = 0x47424752;
+    /// `"GRGB"`: `G8R8_G8B8_UNORM`.
+    pub const G8R8_G8B8_UNORM: u32 = 0x42475247;
+    /// D3D format number 36: `R16G16B16A16_UNORM`.
     pub const R16G16B16A16_UNORM: u32 = 36;
+    /// D3D format number 110: `R16G16B16A16_SNORM`.
     pub const R16G16B16A16_SNORM: u32 = 110;
+    /// D3D format number 111: `R16_FLOAT`.
     pub const R16_FLOAT: u32 = 111;
+    /// D3D format number 112: `R16G16_FLOAT`.
     pub const R16G16_FLOAT: u32 = 112;
+    /// D3D format number 113: `R16G16B16A16_FLOAT`.
     pub const R16G16B16A16_FLOAT: u32 = 113;
+    /// D3D format number 114: `R32_FLOAT`.
     pub const R32_FLOAT: u32 = 114;
+    /// D3D format number 115: `R32G32_FLOAT`.
     pub const R32G32_FLOAT: u32 = 115;
+    /// D3D format number 116: `R32G32B32A32_FLOAT`.
     pub const R32G32B32A32_FLOAT: u32 = 116;
 }

@@ -130,3 +130,92 @@ fn malformed_containers_never_panic() {
         driver::exercise(&v);
     }
 }
+
+/// A three-level KTX 2.0 file and the same file with each level zlib-compressed
+/// (supercompression scheme 3), as a KTX tool would write it.
+#[cfg(feature = "ktx2-zlib")]
+fn zlib_ktx2() -> (Vec<u8>, Vec<u8>) {
+    use rusty_dds::astc::ktx::VkAstcKind;
+    let fp = AstcFootprint::B6X6;
+    let levels: Vec<Vec<u8>> = (0..3)
+        .map(|l| payload(astc::payload_len(100 >> l, 60 >> l, 1, fp).unwrap(), 3 + l))
+        .collect();
+    let refs: Vec<&[u8]> = levels.iter().map(|v| &v[..]).collect();
+    let mut plain = Vec::new();
+    astc::Ktx2View::write(&mut plain, fp, 100, 60, 1, VkAstcKind::Unorm, &refs).unwrap();
+    let le = |o: usize| u64::from_le_bytes(plain[o..o + 8].try_into().unwrap()) as usize;
+    let start = (0..3).map(|l| le(80 + 24 * l)).min().unwrap();
+    let mut z = plain[..start].to_vec();
+    z[44] = 3;
+    for l in (0..3).rev() {
+        let data = rusty_zlib::compress_to_vec_zlib(&levels[l], 6);
+        let (off, base) = (z.len() as u64, 80 + 24 * l);
+        z[base..base + 8].copy_from_slice(&off.to_le_bytes());
+        z[base + 8..base + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        z.extend_from_slice(&data);
+    }
+    (plain, z)
+}
+
+#[cfg(feature = "ktx2-zlib")]
+#[test]
+fn zlib_ktx2_inflates_to_the_plain_file() {
+    let (plain, z) = zlib_ktx2();
+    assert!(z.len() < plain.len());
+    assert!(astc::Ktx2View::parse(&z).is_err());
+    let out = astc::ktx::ktx2_inflate(&z).unwrap();
+    let (a, b) = (
+        astc::Ktx2View::parse(&out).unwrap(),
+        astc::Ktx2View::parse(&plain).unwrap(),
+    );
+    for l in 0..3 {
+        assert_eq!(
+            a.astc_surface(l, 0, 0).unwrap().data,
+            b.astc_surface(l, 0, 0).unwrap().data
+        );
+    }
+    assert_eq!(astc::ktx::ktx2_inflate(&plain).unwrap(), plain);
+}
+
+/// Damaged, truncated, short and oversized zlib levels are errors, and a header
+/// claiming a huge surface does not reserve it.
+#[cfg(feature = "ktx2-zlib")]
+#[test]
+fn bad_zlib_ktx2_is_refused() {
+    let (_, z) = zlib_ktx2();
+    for n in 0..z.len() {
+        assert!(astc::ktx::ktx2_inflate(&z[..n]).is_err(), "cut at {n}");
+    }
+    for bit in 0..z.len() * 8 {
+        let mut m = z.clone();
+        m[bit / 8] ^= 1 << (bit % 8);
+        driver::exercise(&m);
+    }
+    let dims = |w: u32, h: u32| {
+        let mut m = z.clone();
+        m[20..24].copy_from_slice(&w.to_le_bytes());
+        m[24..28].copy_from_slice(&h.to_le_bytes());
+        astc::ktx::ktx2_inflate(&m)
+    };
+    assert!(
+        dims(64, 60).is_err(),
+        "levels hold more than the header says"
+    );
+    assert!(
+        dims(200, 60).is_err(),
+        "levels hold less than the header says"
+    );
+    assert!(dims(1 << 20, 1 << 20).is_err());
+}
+
+/// Zstandard needs its own feature.
+#[cfg(all(feature = "ktx2-zlib", not(feature = "ktx2-zstd")))]
+#[test]
+fn zstd_ktx2_needs_its_feature() {
+    let (_, mut z) = zlib_ktx2();
+    z[44] = 2;
+    assert!(matches!(
+        astc::ktx::ktx2_inflate(&z),
+        Err(rusty_dds::Error::UnsupportedFormat)
+    ));
+}

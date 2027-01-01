@@ -93,7 +93,7 @@ fn snapshot() -> String {
         (13, 7, Some(3)),
     ];
     for v in 0..=132u32 {
-        let Some(format) = <DxgiFormat as num_traits::FromPrimitive>::from_u32(v) else {
+        let Some(format) = DxgiFormat::from_u32(v) else {
             continue;
         };
         for &(w, h, depth) in sizes {

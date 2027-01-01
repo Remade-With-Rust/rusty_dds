@@ -1,10 +1,11 @@
 //! Decode speed on ambientCG corpus DDS (same maps as encode corpus harvest).
 //!
 //! ```text
-//! cargo run --release --example harvest_corpus_decode_vs_dxtex
+//! cargo run --release --example harvest_corpus_decode_vs_dxtex                # as shipped
+//! cargo run --release --example harvest_corpus_decode_vs_dxtex -- --one-core  # both on one core
 //! ```
 //!
-//! Writes `docs/artifacts/decode-vs-baselines.{json,md}`.
+//! Writes `docs/artifacts/decode-vs-baselines[-one-core].{json,md}`.
 
 use rusty_dds::*;
 use std::fs::{self, File};
@@ -13,9 +14,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+#[path = "common/one_core.rs"]
+mod one_core;
+
 const ITERS: u32 = 20;
 
 fn main() {
+    let one_core = one_core::requested();
+    let stem = if one_core {
+        "decode-vs-baselines-one-core"
+    } else {
+        "decode-vs-baselines"
+    };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let corpus = root.join("corpus");
     let manifest_path = corpus.join("manifest.json");
@@ -109,6 +119,12 @@ fn main() {
             "Same DDS bytes for both peers (encoded by rusty_dds from corpus PNGs).",
             "Roles: albedo / normal / mask. ratio < 1 => rusty_dds faster.",
             dxtex_note,
+            if one_core {
+                "Both programs pinned to the same single core."
+            } else {
+                "Default settings of both: rusty_dds may use every core (BC7), DirectXTex uses one."
+            },
+            concat!("rusty_dds ", env!("CARGO_PKG_VERSION"), "."),
         ],
         "rows": rows,
         "summary": summarize(&rows),
@@ -116,7 +132,7 @@ fn main() {
 
     write_json_md(
         &artifacts,
-        "decode-vs-baselines",
+        stem,
         &report,
         "Decode (corpus) vs Microsoft DirectXTex",
     );
@@ -281,7 +297,7 @@ fn load_png_as_rgba(path: &Path, role: &str) -> Result<(u32, u32, Vec<u8>), Stri
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
+    let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let w = info.width;
     let h = info.height;
