@@ -3,6 +3,72 @@
 All notable changes to `rusty_dds`. Dates are release dates; every performance
 figure is reproducible from the repo with the command given beside it.
 
+## [0.11.7](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.6...v0.11.7) - 2027-01-01
+
+### Other
+
+- performance of 0.11.7 against 0.11.6
+- paired benchmark of this checkout against a published release
+- move every dependency to its newest release
+- *(bc7-m1)* fit one-colour subsets straight from the 6-bit quantizer
+- *(bc7-m1)* close all eight shapes from one exact gate kernel
+- *(bc6h)* pack a block in closed form from the registers
+- *(bc6h)* compare the refit with the fitted pair once
+- *(bc1)* keep the lattice climb's round count a constant
+- *(bc7-m1)* keep the scalar fit out of the mode-1 entry
+- clear clippy findings in the new kernels and tests
+- *(decode)* UNORM, SNORM and packed formats to f32 in AVX2 runs
+- *(decode)* float formats to f32 through F16C and AVX2 runs
+- *(decode)* BC4/BC5 to f32 in one AVX2 surface kernel
+- *(decode)* run BC1/2/3 edge blocks through the surface kernels
+- *(decode)* unpack BC3 alpha once per block
+- *(decode)* build the BC1/2/3 colour palette in registers
+- *(decode)* BC7 dual-index modes 4 and 5 as AVX2 kernels
+- *(decode)* BC7 partitioned modes 0, 1, 2, 3, 7 as AVX2 kernels
+- *(decode)* BC7 mode 6 whole-block AVX2 kernel
+- *(decode)* keep every BC7 mode 6 block on the fast path
+- *(alpha)* solve the alpha least-squares endpoints in one kernel
+- *(alpha)* score endpoint candidates in batches inside one kernel
+- *(alpha)* stop scoring alpha blocks whose answer is already known
+- *(bc1)* do not refit a least-squares pair equal to the incumbent
+- *(bc1)* solve the least-squares endpoints in one kernel from a weight table
+- *(bc1)* climb the 565 lattice in one kernel that shares work between candidates
+- *(bc7)* reject a losing alpha half from its seed error
+- *(bc7)* score two alpha endpoint pairs per register
+- *(bc7)* fuse the mode 4 and 5 alpha half into one kernel
+- *(bc7)* run the mode 4 and 5 colour search in one kernel
+- *(bc7)* solve the mode 4 and 5 colour refit from integer sums
+- *(bc7)* skip mode 4 and 5 colour fits that cannot win
+- *(bc7)* pack a mode 4 or 5 block only when it wins
+- *(bc7)* solve the mode-6 refit from integer sums in one kernel
+- *(bc7)* skip a farthest pair that is a seed with its ends swapped
+- *(bc7)* AVX2 kernel for the extra mode-6 seeds
+- *(bc7)* ask for the extra mode-6 seeds once
+- *(bc7-m1)* find both subsets' seed endpoints inside the fit kernel
+- *(bc7-m1)* integer least-squares refit inside the fit kernel
+- *(bc7-m1)* AVX2 palette build and index fit for both subsets at once
+- *(bc7-m1)* score all shortlisted shapes in one AVX2 kernel
+- *(bc7-m1)* pack only the winning shape, without the field writer
+- *(bc7-m1)* constant member lists for the shortlisted shapes
+- *(bc7-m1)* closed form for the 6-bit p-bit quantizer
+- *(bc6h)* unquantize endpoints from the quantizer's own masks
+- *(bc6h)* quantize all six endpoints in one register
+- *(bc6h)* run the whole slice inside one AVX2 function
+- *(bc6h)* solve the endpoint refit from integer sums
+- *(bc6h)* fit indices on 16-bit lanes
+- *(bc6h)* build the palette in an AVX2 kernel
+- *(bc6h)* convert a block to half bits and extremes in one AVX2 kernel
+- *(bc6h)* keep the block's pixels planar instead of transposing per fit
+- *(bc6h)* gather whole blocks by rows
+- *(bc6h)* quantize endpoints by closed form
+- *(bc6h)* skip the second fit when the refit keeps the endpoint pair
+- *(bc6h)* pack one-colour blocks without a palette, fit or refit
+- 8,200 active installs
+- 8,075 active installs
+- 5,635 active installs
+- 5,625 active installs
+- 5,039 active installs
+
 ## [0.11.6](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.5...v0.11.6) - 2026-11-25
 
 ### Fixed
