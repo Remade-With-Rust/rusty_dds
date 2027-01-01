@@ -35,3 +35,5 @@ tools/astc-harness/Cargo.lock
 corpus/astc/
 bench/astc/target/
 bench/astc/Cargo.lock
+bench/paired/target/
+bench/paired/Cargo.lock

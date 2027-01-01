@@ -1,0 +1,17 @@
+[package]
+name = "paired_bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "This checkout vs a published rusty_dds, alternating in one process. Not part of the published crate."
+
+# Standalone: never a member of the library's (non-)workspace.
+[workspace]
+
+[dependencies]
+rusty_dds = { path = "../..", default-features = false, features = ["decode", "encode", "simd"] }
+# The release to compare with.
+rusty_dds_ref = { package = "rusty_dds", version = "=0.11.6", default-features = false, features = ["decode", "encode", "simd"] }
+
+[profile.release]
+debug = false
