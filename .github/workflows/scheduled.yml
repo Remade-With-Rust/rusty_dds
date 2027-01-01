@@ -7,6 +7,9 @@
 name: scheduled
 
 on:
+  # A change to the targets or to this file is tried out before it is merged.
+  pull_request:
+    paths: ["fuzz/**", ".github/workflows/scheduled.yml"]
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:

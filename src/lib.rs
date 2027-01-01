@@ -66,14 +66,16 @@
 //! [docs/stability.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/stability.md).
 
 #![cfg_attr(not(feature = "__astc_internals"), warn(missing_docs))]
-// Parts shared by several features have fewer users when one of them is off.
+// Parts shared by several features have fewer users when one of them is off, or
+// on a CPU with fewer vector kernels.
 // The default build still reports anything nobody uses.
 #![cfg_attr(
     not(all(
         feature = "decode",
         feature = "encode",
         feature = "simd",
-        feature = "astc"
+        feature = "astc",
+        target_arch = "x86_64"
     )),
     allow(dead_code)
 )]

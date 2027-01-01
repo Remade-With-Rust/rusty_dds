@@ -167,9 +167,11 @@ fn main() {
         } else {
             (16384, 4, strip(&crop, 4, 4096))
         };
+        // 1.0 changed the bytes of RDO encodes on purpose (docs/migration-1.0.md).
         assert!(
-            old::encode(format, &px, w, h, lambda).data
-                == new::encode(format, &px, w, h, lambda).data,
+            lambda > 0.0
+                || old::encode(format, &px, w, h, lambda).data
+                    == new::encode(format, &px, w, h, lambda).data,
             "{format} {image}: different bytes"
         );
         let rdo = if lambda > 0.0 { " RDO" } else { "" };

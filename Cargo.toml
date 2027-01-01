@@ -34,6 +34,9 @@ exclude = [
     "bench/paired/*",
     "docs/artifacts/*.json",
     "target/*",
+    ".github/*",
+    ".gitattributes",
+    "release-plz.toml",
     # Internal campaign planning: refutation ledgers, session coordination
     # notes and measurement archaeology. Useful in the repo, noise in a
     # published package.

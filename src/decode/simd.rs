@@ -257,8 +257,7 @@ unsafe fn bc4_palette_xmm(a0: u8, a1: u8, is_signed: bool) -> __m128i {
     // unused-import lint resolved that shadowing differently on 1.73 (the
     // declared MSRV) than on stable — six warnings on one, zero on the other.
     use core::arch::x86_64::{
-        _mm_add_epi32, _mm_blend_epi16, _mm_mullo_epi32, _mm_packs_epi32, _mm_setr_epi32,
-        _mm_srai_epi32,
+        _mm_add_epi32, _mm_blend_epi16, _mm_mullo_epi32, _mm_packs_epi32, _mm_srai_epi32,
     };
     let (e0, e1) = if is_signed {
         ((a0 as i8 as i32).max(-127), (a1 as i8 as i32).max(-127))
