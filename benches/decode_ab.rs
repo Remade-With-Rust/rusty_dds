@@ -6,8 +6,9 @@
 //! cargo bench --bench decode_ab
 //! ```
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use rusty_dds::*;
+use std::hint::black_box;
 
 fn dxgi_for(content: DecodeContent) -> DxgiFormat {
     match content {

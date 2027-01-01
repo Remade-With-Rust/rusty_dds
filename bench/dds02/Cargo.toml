@@ -13,8 +13,8 @@ rusty_dds = { path = "../..", features = ["decode", "encode", "simd"] }
 # Default features, as MaterialCraft builds it (rayon is used by its encoder only).
 dds = "=0.2.0"
 bytemuck = "1"
-png = "0.17"
-rusty_alloc-api = { path = "../../../rusty_alloc/crates/rusty_alloc_api", optional = true }
+png = "0.18"
+rusty_alloc-api = { version = "2.8.0", optional = true }
 
 [features]
 # Link rusty_alloc as the global allocator (MaterialCraft's shipping allocator).

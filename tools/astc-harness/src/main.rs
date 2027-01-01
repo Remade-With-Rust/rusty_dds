@@ -723,9 +723,9 @@ fn astcenc_bin() -> String {
 }
 
 fn read_png_rgba(path: &str) -> (u32, u32, Vec<u8>) {
-    let dec = png::Decoder::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}")));
+    let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"))));
     let mut r = dec.read_info().unwrap();
-    let mut buf = vec![0; r.output_buffer_size()];
+    let mut buf = vec![0; r.output_buffer_size().expect("png too large")];
     let info = r.next_frame(&mut buf).unwrap();
     let px = (info.width * info.height) as usize;
     let rgba = match (info.color_type, info.bit_depth) {
@@ -1016,9 +1016,9 @@ fn cmd_dds(tmp: &str) -> bool {
 }
 
 fn load_rgba(path: &str) -> (u32, u32, Vec<u8>) {
-    let dec = png::Decoder::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}")));
+    let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"))));
     let mut r = dec.read_info().unwrap();
-    let mut buf = vec![0; r.output_buffer_size()];
+    let mut buf = vec![0; r.output_buffer_size().expect("png too large")];
     let info = r.next_frame(&mut buf).unwrap();
     let px = (info.width * info.height) as usize;
     let rgba: Vec<u8> = match (info.color_type, info.bit_depth) {

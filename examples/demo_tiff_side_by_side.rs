@@ -262,19 +262,19 @@ impl DemoApp {
 }
 
 impl eframe::App for DemoApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         // Drag-drop
         let dropped = ctx.input(|i| {
             for f in &i.raw.dropped_files {
-                if let Some(path) = &f.path {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if ext == "tif" || ext == "tiff" {
-                        return Some(path.clone());
-                    }
+                let path = f.path();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "tif" || ext == "tiff" {
+                    return Some(path.to_path_buf());
                 }
             }
             None
@@ -283,7 +283,7 @@ impl eframe::App for DemoApp {
             self.load_tiff(&p);
         }
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("TIFF → DDS → decode");
                 ui.separator();
@@ -325,7 +325,7 @@ impl eframe::App for DemoApp {
             ui.label(&self.status);
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let avail = ui.available_size();
             let col_w = (avail.x - 16.0) / 3.0;
             ui.horizontal(|ui| {

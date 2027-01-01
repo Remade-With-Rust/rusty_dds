@@ -84,29 +84,29 @@ tuning = []
 [dependencies]
 bitflags = "2.4"
 byteorder = "1.5"
-enum-primitive-derive = "0.2"
+enum-primitive-derive = "0.3"
 num-traits = "0.2"
 bcdec_rs = { version = "0.2", optional = true }
 # KTX 2.0 Zstandard supercompression (feature `ktx2-zstd`, off by default).
 # Pure Rust; its MSRV is 1.85, so the feature raises the MSRV to 1.85.
-rusty_zstd = { version = "0.5.1", optional = true, default-features = false, features = ["alloc"] }
+rusty_zstd = { version = "0.5.11", optional = true, default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Off-the-shelf container baseline for parse A/B (not used by the library itself).
-ddsfile = "0.5.2"
+ddsfile = "0.6"
 # Independent layout + decode oracle for the NPOT mip-chain regression test
 # (#12): image-rs's DDS crate (MIT OR Apache-2.0). Dev-only, never shipped.
 dds = { version = "=0.2.0", default-features = false }
 serde_json = "1"
-tiff = { version = "0.9", default-features = true }
+tiff = { version = "0.11", default-features = true }
 # BC6H decode-oracle for tests (same crate/version the decode feature uses).
 bcdec_rs = "0.2"
 # Pure-Rust deflate for the RDO rate harness (rate metric = zip/p4k channel).
-miniz_oxide = "0.8"
-png = "0.17"
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-rfd = "0.15"
+miniz_oxide = "0.9"
+png = "0.18"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18"
 
 [[bin]]
 name = "rusty-dds"
