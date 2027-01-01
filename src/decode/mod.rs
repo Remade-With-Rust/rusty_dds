@@ -17,6 +17,8 @@ pub(crate) mod neon;
 pub mod reference;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) mod simd;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod simd_f32;
 mod uncompressed;
 
 use crate::content::{

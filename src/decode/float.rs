@@ -800,9 +800,31 @@ pub(crate) fn decode_bc45_f32(
     {
         return Err(Error::OutOfBounds);
     }
+    let data = &data[..need];
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if super::simd_f32::bc45(data, w, h, signed, two, grey, dst) {
+        return Ok(());
+    }
+    bc45_scalar(data, w, h, signed, two, grey, dst);
+    Ok(())
+}
+
+/// The portable form of [`decode_bc45_f32`], and the oracle for its AVX2 twin.
+/// `data` and `dst` hold exactly the surface's blocks and pixels.
+pub(super) fn bc45_scalar(
+    data: &[u8],
+    w: usize,
+    h: usize,
+    signed: bool,
+    two: bool,
+    grey: bool,
+    dst: &mut [f32],
+) {
+    let bx = w.div_ceil(4);
+    let block = if two { 16 } else { 8 };
     let pitch = w * 4;
     let t = Bc4Tables::get();
-    for (yb, row_blocks) in data[..need].chunks_exact(bx * block).enumerate() {
+    for (yb, row_blocks) in data.chunks_exact(bx * block).enumerate() {
         let y0 = yb * 4;
         let rows_here = (h - y0).min(4);
         for (xb, blk) in row_blocks.chunks_exact(block).enumerate() {
@@ -846,7 +868,6 @@ pub(crate) fn decode_bc45_f32(
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
