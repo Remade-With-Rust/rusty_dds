@@ -383,7 +383,7 @@ fn fit_subset(
     (best_ends, best_idx, best_err)
 }
 
-pub(super) fn ls_endpoints(
+fn ls_endpoints(
     pixels: &[[u8; 4]; 16],
     idxs: &[usize],
     indices: &[u8; 16],

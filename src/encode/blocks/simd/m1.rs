@@ -2,7 +2,7 @@
 //! oracle. All integer arithmetic here is exact, so results are identical.
 #![cfg(target_arch = "x86_64")]
 
-use super::super::m1::{ls_endpoints, member_table, Fit, Members, MEMBERS};
+use super::super::m1::{member_table, Fit, Members, MEMBERS};
 use super::has_avx2;
 use std::arch::x86_64::*;
 
@@ -276,6 +276,119 @@ unsafe fn subset_sums<const R0: usize>(v: __m128i) -> __m128i {
     }
 }
 
+/// Totals of two subsets, `[subset 0 | subset 1]`, from four dwords per register.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn subset_quads<const R0: usize>(r01: __m256i, r23: __m256i) -> __m256i {
+    if R0 == 2 {
+        return _mm256_add_epi32(
+            _mm256_permute2x128_si256::<0x20>(r01, r23),
+            _mm256_permute2x128_si256::<0x31>(r01, r23),
+        );
+    }
+    // One register is a subset of its own; add the other pair to its neighbour.
+    let (pair, rest) = if R0 == 1 { (r23, r01) } else { (r01, r23) };
+    let pair = _mm256_add_epi32(pair, _mm256_permute2x128_si256::<0x01>(pair, pair));
+    let zero = _mm256_setzero_si256();
+    let pair = if R0 == 1 {
+        _mm256_blend_epi32::<0xF0>(zero, pair)
+    } else {
+        _mm256_blend_epi32::<0x0F>(zero, pair)
+    };
+    _mm256_add_epi32(rest, pair)
+}
+
+/// Twin of `ls_endpoints` for both subsets: the refit endpoints as words, in the
+/// layout of [`Cand::ends`], with `seeds` kept where the system is degenerate;
+/// `None` if both are. `r01`/`r23` are the block's bytes in [`Order`].
+///
+/// The scalar sums are exact: every term is an integer over 64 or 4096 and the
+/// totals stay below 2^24 such units. So they are summed as integers here. The
+/// solve then runs on the unscaled totals; a power-of-two factor changes no f32
+/// rounding, and the factors left over come to the 64 applied to `det`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn refit_ends<const R0: usize>(
+    r01: __m256i,
+    r23: __m256i,
+    idx: __m128i,
+    seeds: __m256i,
+) -> Option<__m256i> {
+    // Channels side by side, [R; 4] [G; 4] [B; 4] [1; 4] for each register.
+    let planar = |v: __m256i| {
+        let sh = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        ));
+        _mm256_blend_epi32::<0b1000_1000>(_mm256_shuffle_epi8(v, sh), _mm256_set1_epi8(1))
+    };
+    let (c01, c23) = (planar(r01), planar(r23));
+    // Products are at most 2 * 255 * 64 per word, so `maddubs` cannot saturate.
+    let quads = |c: __m256i, w: __m256i| {
+        _mm256_madd_epi16(_mm256_maddubs_epi16(c, w), _mm256_set1_epi16(1))
+    };
+    let one = _mm256_set1_epi8(1);
+    let sum_x = subset_quads::<R0>(quads(c01, one), quads(c23, one));
+
+    // `W3` by index, then each register's four weights under every channel.
+    let w3 = _mm_setr_epi8(0, 9, 18, 27, 37, 46, 55, 64, 0, 0, 0, 0, 0, 0, 0, 0);
+    let w = _mm_shuffle_epi8(w3, idx);
+    let w2 = _mm256_broadcastsi128_si256(w);
+    let w01 = _mm256_shuffle_epi8(
+        w2,
+        _mm256_setr_epi8(
+            0, 1, 8, 9, 0, 1, 8, 9, 0, 1, 8, 9, 0, 1, 8, 9, 2, 3, 10, 11, 2, 3, 10, 11, 2, 3, 10,
+            11, 2, 3, 10, 11,
+        ),
+    );
+    let w23 = _mm256_shuffle_epi8(
+        w2,
+        _mm256_setr_epi8(
+            4, 5, 12, 13, 4, 5, 12, 13, 4, 5, 12, 13, 4, 5, 12, 13, 6, 7, 14, 15, 6, 7, 14, 15, 6,
+            7, 14, 15, 6, 7, 14, 15,
+        ),
+    );
+    // Fourth lanes: the sum of `w` in `b1`, of `u = 64 - w` in `b0`.
+    let b1 = subset_quads::<R0>(quads(c01, w01), quads(c23, w23));
+    let b0 = _mm256_sub_epi32(_mm256_slli_epi32::<6>(sum_x), b1);
+    let sq = _mm_maddubs_epi16(w, w);
+    let sq = _mm_cvtepu16_epi32(_mm_add_epi16(sq, _mm_srli_si128::<8>(sq)));
+    let a11 = _mm256_permutevar8x32_epi32(
+        _mm256_castsi128_si256(subset_sums::<R0>(sq)),
+        _mm256_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3),
+    );
+    // sum(uw) = 64 sum(w) - sum(ww), sum(uu) = 64 sum(u) - sum(uw).
+    let sum64 = |b: __m256i| _mm256_slli_epi32::<6>(_mm256_shuffle_epi32::<0xFF>(b));
+    let a01 = _mm256_sub_epi32(sum64(b1), a11);
+    let a00 = _mm256_sub_epi32(sum64(b0), a01);
+
+    let (a00, a01) = (_mm256_cvtepi32_ps(a00), _mm256_cvtepi32_ps(a01));
+    let (a11, b0) = (_mm256_cvtepi32_ps(a11), _mm256_cvtepi32_ps(b0));
+    let b1 = _mm256_cvtepi32_ps(b1);
+    let det = _mm256_sub_ps(_mm256_mul_ps(a00, a11), _mm256_mul_ps(a01, a01));
+    // `det` is zero when all weights agree and far above the limit otherwise,
+    // never negative, so the scalar's `abs` has nothing to do.
+    let flat = _mm256_cmp_ps::<_CMP_LT_OQ>(det, _mm256_set1_ps(1e-4 * 16_777_216.0));
+    if _mm256_movemask_ps(flat) == 0xFF {
+        return None;
+    }
+    let det = _mm256_mul_ps(det, _mm256_set1_ps(1.0 / 64.0));
+    // `round_clamp_u8`: the fraction left by truncation is exact, so comparing
+    // it with a half rounds halves up as the f64 form does.
+    let solve = |p: __m256, x: __m256, q: __m256, y: __m256| {
+        let v = _mm256_div_ps(_mm256_sub_ps(_mm256_mul_ps(p, x), _mm256_mul_ps(q, y)), det);
+        let v = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(255.0));
+        let i = _mm256_cvttps_epi32(v);
+        let frac = _mm256_sub_ps(v, _mm256_cvtepi32_ps(i));
+        let up = _mm256_cmp_ps::<_CMP_GE_OQ>(frac, _mm256_set1_ps(0.5));
+        _mm256_sub_epi32(i, _mm256_castps_si256(up))
+    };
+    let e0 = solve(a11, b0, a01, b1);
+    let e1 = solve(a00, b1, a01, b0);
+    // The fourth word solves for the constant 1 and quantizes to 0.
+    let ends = _mm256_packs_epi32(e0, e1);
+    Some(_mm256_blendv_epi8(ends, seeds, _mm256_castps_si256(flat)))
+}
+
 /// A candidate for both subsets, or the best of several per subset.
 #[derive(Clone, Copy)]
 struct Cand {
@@ -474,49 +587,20 @@ unsafe fn fit_shape_avx2_impl<const R0: usize>(
         rest,
     };
 
-    let words =
-        |v: &[[u8; 4]; 4]| _mm256_cvtepu8_epi16(_mm_loadu_si128(v.as_ptr() as *const __m128i));
-    let e = words(&seeds);
+    let e = _mm256_cvtepu8_epi16(_mm_loadu_si128(seeds.as_ptr() as *const __m128i));
     let best = fit_ends::<0, R0>(&pre, e).min(fit_ends::<1, R0>(&pre, e));
     let first0 = _mm_cvtsi128_si32(best.err);
     let first1 = _mm_extract_epi32::<3>(best.err);
     if first0 > err_limit || first1 > err_limit {
         return None;
     }
-    let pixel_order = |c: &Cand| {
-        let place = _mm_loadu_si128(order.place.as_ptr() as *const __m128i);
-        let mut out = [0u8; 16];
-        _mm_storeu_si128(
-            out.as_mut_ptr() as *mut __m128i,
-            _mm_shuffle_epi8(c.index_bytes(), place),
-        );
-        out
-    };
-
     // One LS refit. A degenerate subset keeps its seeds: that repeats its own
     // candidates, which are never strictly better.
-    let idx = pixel_order(&best);
-    let mut refit = seeds;
-    let mut any = false;
-    for s in 0..2 {
-        let m = &MEMBERS[k];
-        let members = &m.idx[s][..m.n[s].min(16)];
-        let mut mi = [0u8; 16];
-        for (v, &i) in mi.iter_mut().zip(members) {
-            *v = idx[i & 15];
-        }
-        if let Some((a, b)) = ls_endpoints(pixels, members, &mi) {
-            refit[2 * s] = [a[0], a[1], a[2], 0];
-            refit[2 * s + 1] = [b[0], b[1], b[2], 0];
-            any = true;
-        }
-    }
-    let best = if any {
-        let e = words(&refit);
-        best.min(fit_ends::<0, R0>(&pre, e))
-            .min(fit_ends::<1, R0>(&pre, e))
-    } else {
-        best
+    let best = match refit_ends::<R0>(r01, r23, best.index_bytes(), e) {
+        Some(e) => best
+            .min(fit_ends::<0, R0>(&pre, e))
+            .min(fit_ends::<1, R0>(&pre, e)),
+        None => best,
     };
 
     // Subset 1's first pass had to fit in what subset 0 finally left over.
@@ -533,10 +617,18 @@ unsafe fn fit_shape_avx2_impl<const R0: usize>(
             _mm256_extracti128_si256::<1>(best.ends),
         ),
     );
+    let mut idx = [0u8; 16];
+    _mm_storeu_si128(
+        idx.as_mut_ptr() as *mut __m128i,
+        _mm_shuffle_epi8(
+            best.index_bytes(),
+            _mm_loadu_si128(order.place.as_ptr() as *const __m128i),
+        ),
+    );
     Some(Fit {
         k,
         ends,
-        idx: pixel_order(&best),
+        idx,
         err: err as i64,
     })
 }
