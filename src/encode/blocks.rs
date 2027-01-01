@@ -14,6 +14,7 @@ use super::tuning::{
     bc7_m1_min_err, signed_window_enabled, unsigned_window_enabled,
 };
 use crate::error::Error;
+use crate::workers;
 
 mod m1;
 mod rdo;
@@ -197,51 +198,25 @@ fn encode_image_parallel(
     encode_block: impl Fn([[u8; 4]; 16], &mut [u8]) + Sync,
     out: &mut [u8],
 ) {
-    let row_bytes = blocks_x * block_bytes;
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, blocks_y);
-
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(workers);
-    let base = blocks_y / workers;
-    let extra = blocks_y % workers;
-    let mut start = 0;
-    for wi in 0..workers {
-        let len = base + usize::from(wi < extra);
-        ranges.push((start, start + len));
-        start += len;
-    }
-
+    // More bands than cores, so slow and fast cores finish together. Blocks are
+    // independent: the split never changes a byte.
+    let ranges = workers::split(blocks_y, workers::cores() * 4);
     // Propagate encode quality into worker threads (thread-local is per-thread).
     let q = QUALITY.with(|c| c.get());
-
-    std::thread::scope(|scope| {
-        let mut rest = out;
-        for &(by0, by1) in &ranges {
-            let band_len = (by1 - by0) * row_bytes;
-            // Clamped so the split cannot panic. The strips exactly partition
-            // `out`, so this never truncates; saying it in code is what lets the
-            // compiler drop the panic path.
-            let (band, tail) = rest.split_at_mut(band_len.min(rest.len()));
-            rest = tail;
-            let encode_block = &encode_block;
-            scope.spawn(move || {
-                with_quality(q, || {
-                    // Straight into the band — see `encode_image_serial`.
-                    let mut slots = band.chunks_exact_mut(block_bytes);
-                    for by in by0..by1 {
-                        for bx in 0..blocks_x {
-                            let Some(slot) = slots.next() else {
-                                return; // band sized by the caller; unreachable
-                            };
-                            encode_block(gather_block(rgba, w, h, bx, by), slot);
-                        }
-                    }
-                });
-            });
-        }
-        debug_assert!(rest.is_empty());
+    let jobs = workers::bands(out, &ranges, blocks_x * block_bytes);
+    workers::run(jobs, |(by0, by1, band)| {
+        with_quality(q, || {
+            // Straight into the band — see `encode_image_serial`.
+            let mut slots = band.chunks_exact_mut(block_bytes);
+            for by in by0..by1 {
+                for bx in 0..blocks_x {
+                    let Some(slot) = slots.next() else {
+                        return; // band sized by the caller; unreachable
+                    };
+                    encode_block(gather_block(rgba, w, h, bx, by), slot);
+                }
+            }
+        })
     });
 }
 

@@ -2203,8 +2203,6 @@ dependencies = [
  "dds",
  "ddsfile",
  "eframe",
- "enum-primitive-derive",
- "num-traits",
  "rfd",
  "rusty_png",
  "rusty_tiff",

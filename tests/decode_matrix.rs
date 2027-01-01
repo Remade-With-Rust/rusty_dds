@@ -1,6 +1,9 @@
 //! Phase 2b: decode completeness matrix — every LDR content × applicable context.
 //!
-//! Oracle: [`rusty_dds::reference::reference_rgba8`] (direct `bcdec_rs` tiling).
+//! Oracle: `common/reference.rs` (direct `bcdec_rs` tiling).
+
+#[path = "common/reference.rs"]
+mod reference;
 
 use rusty_dds::*;
 use std::fs;

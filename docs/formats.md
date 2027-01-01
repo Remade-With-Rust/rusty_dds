@@ -159,5 +159,5 @@ header whose declared geometry cannot exist yields `UnsupportedFormat` or
 | `astc` | ✅ | `rusty_dds::astc`: ASTC decode (with `decode`), encode (with `encode`), `.astc` / KTX 1.0 / KTX 2.0 containers, ASTC inside DDS. Pure Rust, no extra dependency |
 | `ktx2-zstd` | ❌ | Zstandard-supercompressed KTX 2.0 (`astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zstd`; raises the MSRV to 1.85 |
 | `ktx2-zlib` | ❌ | zlib-supercompressed KTX 2.0 (`astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zlib`; raises the MSRV to 1.75 |
-| `tuning` | ❌ | **Development only.** Re-opens the frozen encoder constants (BCn and the ASTC search limits) to `RUSTY_DDS_*` environment overrides. Never enable in a shipped build — encoder output would stop being a pure function of its inputs. |
+| `__tuning` | ❌ | **Development only.** Re-opens the frozen encoder constants (BCn and the ASTC search limits) to `RUSTY_DDS_*` environment overrides. Never enable in a shipped build — encoder output would stop being a pure function of its inputs. |
 | _(none)_ | — | container + surfaces + `UploadPlan` + `decode_content()` classification |

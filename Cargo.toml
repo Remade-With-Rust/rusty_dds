@@ -84,13 +84,11 @@ simd = []
 # environment overrides so the campaign harnesses can sweep them. A shipped
 # build must never enable this: encoder output would stop being a pure
 # function of (source bytes, crate version, EncodeLayout).
-tuning = []
+__tuning = []
 
 [dependencies]
 bitflags = "2.4"
 byteorder = "1.5"
-enum-primitive-derive = "0.3"
-num-traits = "0.2"
 bcdec_rs = { version = "0.2", optional = true }
 # KTX 2.0 Zstandard supercompression (feature `ktx2-zstd`, off by default).
 # Pure Rust; its MSRV is 1.85, so the feature raises the MSRV to 1.85.
@@ -123,14 +121,6 @@ rfd = "0.18"
 name = "rusty-dds"
 path = "src/bin/rusty_dds.rs"
 required-features = ["decode", "encode"]
-
-[[bin]]
-name = "ddsinfo"
-path = "src/bin/ddsinfo.rs"
-
-[[bin]]
-name = "retag"
-path = "src/bin/retag.rs"
 
 [[bench]]
 name = "parse_ab"

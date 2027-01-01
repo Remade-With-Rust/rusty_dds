@@ -1,0 +1,30 @@
+# Dependency policy. Run: cargo deny check
+
+[graph]
+all-features = true
+# The demo window of one example brings in a large tree that is never shipped.
+exclude-dev = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# What the shipped dependencies use, and nothing wider.
+allow = ["MIT", "Apache-2.0", "Zlib"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# No C in the shipped library.
+deny = [
+    { crate = "libz-sys" },
+    { crate = "zstd-sys" },
+    { crate = "cc" },
+    { crate = "cmake" },
+    { crate = "pkg-config" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

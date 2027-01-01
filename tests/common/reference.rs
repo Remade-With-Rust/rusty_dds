@@ -2,8 +2,18 @@
 //!
 //! Mirrors the public decode path so A/B compares the same work.
 
-use super::super::content::{slice_payload_bytes, DecodeContent};
-use crate::error::Error;
+use rusty_dds::{DecodeContent, Error};
+
+/// Bytes of one tightly packed slice.
+fn slice_payload_bytes(kind: DecodeContent, width: u32, height: u32) -> Result<usize, Error> {
+    let (w, h) = (width as usize, height as usize);
+    let blocks = w.div_ceil(4) * h.div_ceil(4);
+    Ok(match kind {
+        DecodeContent::Bc1 | DecodeContent::Bc4UNorm | DecodeContent::Bc4SNorm => blocks * 8,
+        DecodeContent::Rgba8 | DecodeContent::Bgra8 => w * h * 4,
+        _ => blocks * 16,
+    })
+}
 
 /// Decode with the same expansion rules as `rusty_dds`, calling `bcdec_rs` per block.
 pub fn reference_rgba8(
@@ -72,6 +82,7 @@ fn reference_slice(
             }
             Ok(out)
         }
+        _ => Err(Error::UnsupportedFormat),
     }
 }
 

@@ -185,12 +185,11 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     /// Byte range of one subresource inside [`DdsBase::data`](crate::DdsBase::data).
     pub fn subresource_range(&self, id: SubresourceId) -> Result<Range<usize>, Error> {
         let (offset, size) = self.subresource_offset_and_size(id)?;
-        let start = offset as usize;
-        let end = start.checked_add(size as usize).ok_or(Error::OutOfBounds)?;
-        if end > self.data.as_ref().len() {
+        let range = crate::byte_range(offset, size)?;
+        if range.end > self.data.as_ref().len() {
             return Err(Error::TruncatedData);
         }
-        Ok(start..end)
+        Ok(range)
     }
 
     /// Borrowed view of one subresource.
@@ -222,13 +221,13 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         self.validate_subresource_id(id0)?;
         let physical = self.physical_slice_index(id0)?;
         let array_stride = self.get_array_stride()?;
-        let base = physical
+        let base = u64::from(physical)
             .checked_mul(array_stride)
             .ok_or(Error::OutOfBounds)?;
         let mut current = self
             .get_main_texture_size()
             .ok_or(Error::UnsupportedFormat)?;
-        let min_size = self.get_min_mipmap_size_in_bytes();
+        let min_size = u64::from(self.get_min_mipmap_size_in_bytes());
         let mut offset = base;
         let data_len = self.data.as_ref().len();
         let exact = self.has_exact_mip_chain();
@@ -237,14 +236,11 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         }
         let mut out = Vec::with_capacity(levels as usize);
         for level in 0..levels {
-            let start = offset as usize;
-            let end = start
-                .checked_add(current as usize)
-                .ok_or(Error::OutOfBounds)?;
-            if end > data_len {
+            let range = crate::byte_range(offset, current)?;
+            if range.end > data_len {
                 return Err(Error::TruncatedData);
             }
-            out.push(start..end);
+            out.push(range);
             offset = offset.checked_add(current).ok_or(Error::OutOfBounds)?;
             if exact {
                 current = self
@@ -260,14 +256,14 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         Ok(out)
     }
 
-    fn subresource_offset_and_size(&self, id: SubresourceId) -> Result<(u32, u32), Error> {
+    fn subresource_offset_and_size(&self, id: SubresourceId) -> Result<(u64, u64), Error> {
         self.validate_subresource_id(id)?;
 
         let physical = self.physical_slice_index(id)?;
         let array_stride = self.get_array_stride()?;
         let (mip_offset, mip_size) = self.mip_offset_and_size_in_chain(id.mip)?;
 
-        let offset = physical
+        let offset = u64::from(physical)
             .checked_mul(array_stride)
             .and_then(|base| base.checked_add(mip_offset))
             .ok_or(Error::OutOfBounds)?;
@@ -304,22 +300,21 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     }
 
     /// Mip offset/size within one physical slice, matching [`Dds::get_array_stride`]'s chain.
-    fn mip_offset_and_size_in_chain(&self, mip: u32) -> Result<(u32, u32), Error> {
+    fn mip_offset_and_size_in_chain(&self, mip: u32) -> Result<(u64, u64), Error> {
         let levels = self.get_num_mipmap_levels();
         if mip >= levels {
             return Err(Error::OutOfBounds);
         }
         if self.has_exact_mip_chain() {
             let offset = self.exact_chain_size(mip).ok_or(Error::UnsupportedFormat)?;
-            let offset = u32::try_from(offset).map_err(|_| Error::OutOfBounds)?;
             let size = self.exact_mip_size(mip).ok_or(Error::UnsupportedFormat)?;
             return Ok((offset, size));
         }
         let mut current = self
             .get_main_texture_size()
             .ok_or(Error::UnsupportedFormat)?;
-        let min_size = self.get_min_mipmap_size_in_bytes();
-        let mut offset = 0_u32;
+        let min_size = u64::from(self.get_min_mipmap_size_in_bytes());
+        let mut offset = 0_u64;
         for level in 0..levels {
             if level == mip {
                 return Ok((offset, current));

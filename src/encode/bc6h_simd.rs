@@ -153,10 +153,9 @@ unsafe fn pack_lanes(q: __m128i, idx: __m256i, out: &mut [u8]) {
 ///
 /// # Exactness
 ///
-/// `(t * 33826) >> 20` is `t / 31` up to 34966, and the quotient is discarded
-/// above 31805. The range tests are signed: a target of 32768 or more reads as
-/// negative, fails `> 23` and becomes 0, which is the scalar's result for
-/// everything above 31805.
+/// Targets are first cut to 31743, the largest half: everything from 31721 up
+/// takes the top pin, and no lane reads as negative afterwards.
+/// `(t * 33826) >> 20` is `t / 31` in that range.
 ///
 /// `unquantize10` is `q * 64 + 32` away from the pins, and the masks that set
 /// the pins are at hand here: the top one saturates the lane to 0xFFFF, the
@@ -168,14 +167,12 @@ unsafe fn pack_lanes(q: __m128i, idx: __m256i, out: &mut [u8]) {
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn quantize_lanes(t: __m128i) -> (__m128i, __m128i) {
+    let t = _mm_min_epu16(t, _mm_set1_epi16(31743));
     let q = _mm_srli_epi16(_mm_mulhi_epu16(t, _mm_set1_epi16(33826u16 as i16)), 4);
     let q = _mm_max_epi16(q, _mm_set1_epi16(1));
     let q = _mm_min_epi16(q, _mm_set1_epi16(1022));
     let top = _mm_cmpgt_epi16(t, _mm_set1_epi16(31720));
-    let live = _mm_andnot_si128(
-        _mm_cmpgt_epi16(t, _mm_set1_epi16(31805)),
-        _mm_cmpgt_epi16(t, _mm_set1_epi16(23)),
-    );
+    let live = _mm_cmpgt_epi16(t, _mm_set1_epi16(23));
     let uq = _mm_or_si128(_mm_slli_epi16(q, 6), _mm_set1_epi16(32));
     let uq = _mm_or_si128(uq, top);
     // 1022 - (-1): the top pin.

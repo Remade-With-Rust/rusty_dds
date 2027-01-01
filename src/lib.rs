@@ -48,6 +48,8 @@ extern crate bitflags;
 // `no_std` crate later.
 extern crate alloc;
 
+mod c_enum;
+
 mod error;
 pub use error::*;
 
@@ -91,8 +93,6 @@ mod astc_dds;
 #[cfg(all(feature = "astc", feature = "decode"))]
 pub use astc_dds::AstcContent;
 #[cfg(feature = "decode")]
-pub use decode::reference;
-#[cfg(feature = "decode")]
 pub use decode::{DecodeOptions, SingleChannel};
 
 #[cfg(feature = "encode")]
@@ -100,12 +100,16 @@ mod encode;
 #[cfg(feature = "encode")]
 pub use encode::{max_abs_diff, psnr_rgba8, EncodeLayout, EncodeQuality, Rdo};
 
+#[cfg(any(feature = "decode", feature = "encode"))]
+mod workers;
+
 mod upload;
 pub use upload::{GpuFormat, UploadPath, UploadPlan};
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::fmt;
 use std::io::{Read, Write};
+use std::ops::Range;
 
 /// This is the main DirectDraw Surface file structure, generic over how the
 /// payload is stored.
@@ -218,7 +222,7 @@ impl Dds {
         } else {
             array_stride
         };
-        dds.data = vec![0; data_size as usize];
+        dds.data = zeroed_payload(data_size)?;
         Ok(dds)
     }
 
@@ -244,7 +248,7 @@ impl Dds {
         };
         let array_stride = get_array_stride(size, min_mipmap_size, mml);
 
-        let data_size = arraysize
+        let data_size = u64::from(arraysize)
             .checked_mul(array_stride)
             .ok_or(Error::OutOfBounds)?;
 
@@ -278,12 +282,12 @@ impl Dds {
         // the quarter chain above is the fallback.
         let data_size = if dds.has_exact_mip_chain() {
             dds.get_array_stride()?
-                .checked_mul(params.array_layers.unwrap_or(1))
+                .checked_mul(u64::from(params.array_layers.unwrap_or(1)))
                 .ok_or(Error::OutOfBounds)?
         } else {
             data_size
         };
-        dds.data = vec![0; data_size as usize];
+        dds.data = zeroed_payload(data_size)?;
         Ok(dds)
     }
 
@@ -550,7 +554,7 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         }
     }
 
-    pub fn get_main_texture_size(&self) -> Option<u32> {
+    pub fn get_main_texture_size(&self) -> Option<u64> {
         // A planar surface has more rows than its height in pixels.
         if let Some(f) = self.format_of() {
             if f.get_block_size().is_none() && f.surface_rows(2) != Some(2) {
@@ -566,9 +570,11 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         )
     }
 
-    pub fn get_array_stride(&self) -> Result<u32, Error> {
+    pub fn get_array_stride(&self) -> Result<u64, Error> {
         if self.has_exact_mip_chain() {
-            return self.exact_array_stride().ok_or(Error::UnsupportedFormat);
+            return self
+                .exact_chain_size(self.get_num_mipmap_levels())
+                .ok_or(Error::UnsupportedFormat);
         }
         let size = match self.get_main_texture_size() {
             Some(s) => s,
@@ -595,7 +601,7 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
 
     /// Exact bytes of mip `level` of one slice: block columns x block rows x
     /// depth slices. Only meaningful for [`Self::has_exact_mip_chain`].
-    pub(crate) fn exact_mip_size(&self, level: u32) -> Option<u32> {
+    pub(crate) fn exact_mip_size(&self, level: u32) -> Option<u64> {
         let format = self.format_of()?;
         let dim = |v: u32| v.checked_shr(level).unwrap_or(0).max(1);
         let (w, h, d) = (
@@ -603,9 +609,9 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
             dim(self.header.height),
             dim(self.header.depth.unwrap_or(1)),
         );
-        let pitch = format.get_pitch(w)?;
-        let rows = format.surface_rows(h)?;
-        pitch.checked_mul(rows)?.checked_mul(d)
+        let pitch = u64::from(format.get_pitch(w)?);
+        let rows = u64::from(format.surface_rows(h)?);
+        pitch.checked_mul(rows)?.checked_mul(u64::from(d))
     }
 
     /// Exact bytes of the first `levels` mips of one slice, which is also the
@@ -614,18 +620,13 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     pub(crate) fn exact_chain_size(&self, levels: u32) -> Option<u64> {
         let mut size: u64 = 0;
         for level in 0..levels.min(33) {
-            size += u64::from(self.exact_mip_size(level)?);
+            size = size.checked_add(self.exact_mip_size(level)?)?;
         }
         if levels > 33 {
-            size += u64::from(levels - 33) * u64::from(self.exact_mip_size(32)?);
+            let tail = u64::from(levels - 33).checked_mul(self.exact_mip_size(32)?)?;
+            size = size.checked_add(tail)?;
         }
         Some(size)
-    }
-
-    /// Exact bytes of one slice's whole mip chain, saturating.
-    fn exact_array_stride(&self) -> Option<u32> {
-        let size = self.exact_chain_size(self.get_num_mipmap_levels())?;
-        Some(u32::try_from(size).unwrap_or(u32::MAX))
     }
 
     pub fn get_num_array_layers(&self) -> u32 {
@@ -660,27 +661,20 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     /// This gets a reference to the data at the given `array_layer` (which should be
     /// 0 for textures with just one image).
     pub fn get_data(&self, array_layer: u32) -> Result<&[u8], Error> {
-        let (offset, size) = self.get_offset_and_size(array_layer)?;
-        let offset = offset as usize;
-        let size = size as usize;
-        let end = offset.checked_add(size).ok_or(Error::OutOfBounds)?;
-        self.data
-            .as_ref()
-            .get(offset..end)
-            .ok_or(Error::OutOfBounds)
+        let range = self.get_range(array_layer)?;
+        self.data.as_ref().get(range).ok_or(Error::OutOfBounds)
     }
 
-    fn get_offset_and_size(&self, array_layer: u32) -> Result<(u32, u32), Error> {
+    fn get_range(&self, array_layer: u32) -> Result<Range<usize>, Error> {
         // Verify request bounds
         if array_layer >= self.get_num_array_layers() {
             return Err(Error::OutOfBounds);
         }
         let array_stride = self.get_array_stride()?;
-        let offset = array_layer
+        let offset = u64::from(array_layer)
             .checked_mul(array_stride)
             .ok_or(Error::OutOfBounds)?;
-
-        Ok((offset, array_stride))
+        byte_range(offset, array_stride)
     }
 }
 
@@ -691,14 +685,8 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> DdsBase<D> {
     /// Only available when the payload is owned or mutably borrowed — a
     /// [`DdsView`] over `&[u8]` cannot offer it.
     pub fn get_mut_data(&mut self, array_layer: u32) -> Result<&mut [u8], Error> {
-        let (offset, size) = self.get_offset_and_size(array_layer)?;
-        let offset = offset as usize;
-        let size = size as usize;
-        let end = offset.checked_add(size).ok_or(Error::OutOfBounds)?;
-        self.data
-            .as_mut()
-            .get_mut(offset..end)
-            .ok_or(Error::OutOfBounds)
+        let range = self.get_range(array_layer)?;
+        self.data.as_mut().get_mut(range).ok_or(Error::OutOfBounds)
     }
 }
 
@@ -754,6 +742,30 @@ fn read_payload<R: Read>(
     Ok(())
 }
 
+/// `offset .. offset + size` as a range of the payload, if the address space
+/// can hold it.
+pub(crate) fn byte_range(offset: u64, size: u64) -> Result<Range<usize>, Error> {
+    let end = offset.checked_add(size).ok_or(Error::OutOfBounds)?;
+    match (usize::try_from(offset), usize::try_from(end)) {
+        (Ok(start), Ok(end)) => Ok(start..end),
+        _ => Err(Error::OutOfBounds),
+    }
+}
+
+/// A zeroed payload of `size` bytes, or [`Error::OutOfBounds`] if this machine
+/// cannot hold it.
+fn zeroed_payload(size: u64) -> Result<Vec<u8>, Error> {
+    let size = usize::try_from(size).map_err(|_| Error::OutOfBounds)?;
+    // `vec![0; n]` gets pages that are zero already, but it aborts when the
+    // memory is not there. Ask first when the request is large enough to fail.
+    if size > u32::MAX as usize {
+        Vec::<u8>::new()
+            .try_reserve_exact(size)
+            .map_err(|_| Error::OutOfBounds)?;
+    }
+    Ok(vec![0; size])
+}
+
 /// Bytes for one mip-0 surface, or `None` when the header's own fields cannot
 /// describe one.
 ///
@@ -768,20 +780,22 @@ fn get_texture_size(
     pitch_height: u32,
     height: u32,
     depth: Option<u32>,
-) -> Option<u32> {
+) -> Option<u64> {
     let depth = depth.unwrap_or(1);
 
     if let Some(ls) = linear_size {
-        return Some(ls);
+        return Some(u64::from(ls));
     }
-    let pitch = pitch?;
+    let pitch = u64::from(pitch?);
     // A zero pitch height would divide by zero; a format that reports one is
     // not describing a layout we can compute.
     if pitch_height == 0 {
         return None;
     }
     let row_height = height.checked_add(pitch_height - 1)? / pitch_height;
-    pitch.checked_mul(row_height)?.checked_mul(depth)
+    pitch
+        .checked_mul(u64::from(row_height))?
+        .checked_mul(u64::from(depth))
 }
 
 /// Total bytes of one mip chain.
@@ -793,16 +807,17 @@ fn get_texture_size(
 /// would spin for billions of iterations on every metadata query. Accumulation
 /// saturates for the same reason `get_texture_size` is checked: a wrapped
 /// stride would be used to index the payload.
-fn get_array_stride(texture_size: u32, min_mipmap_size: u32, mipmap_levels: u32) -> u32 {
-    let mut stride: u32 = 0;
-    let mut current_mipsize: u32 = texture_size;
+fn get_array_stride(texture_size: u64, min_mipmap_size: u32, mipmap_levels: u32) -> u64 {
+    let min_mipmap_size = u64::from(min_mipmap_size);
+    let mut stride: u64 = 0;
+    let mut current_mipsize: u64 = texture_size;
     let mut level: u32 = 0;
     while level < mipmap_levels {
         stride = stride.saturating_add(current_mipsize);
         level += 1;
         current_mipsize /= 4;
         if current_mipsize <= min_mipmap_size {
-            let remaining = mipmap_levels - level;
+            let remaining = u64::from(mipmap_levels - level);
             return stride.saturating_add(remaining.saturating_mul(min_mipmap_size));
         }
     }

@@ -63,7 +63,7 @@ The one quality loss on that board, named: **`Wood095_NormalGL` BC5S at
 −0.51 dB.** It is the price of defaulting the BC4/BC5 signed window sweep off,
 which cost 3–5× the encode time for 0.05–0.61 dB on maps we already led. That
 trade is recorded in `BC45_SIGNED_WINDOW`, and `RUSTY_DDS_BC45S_WINDOW=1` buys
-it back under the `tuning` feature.
+it back under the `__tuning` feature.
 
 The synthetic grid row is stated plainly rather than aggregated away: it is 54
 synthetic content×context cases, and **DirectXTex is genuinely higher on 17 of
@@ -359,7 +359,7 @@ rusty_dds = "0.11"
 | `simd` | yes | AVX2 encode and decode kernels — runtime-detected, scalar fallback, **byte-identical output**. Turn it off for a build the compiler proves contains no `unsafe`. |
 | `ktx2-zstd` | **no** | Opens Zstandard-compressed KTX2 files (`astc::ktx::ktx2_inflate`) through `rusty_zstd`. Needs Rust 1.85. |
 | `ktx2-zlib` | **no** | Opens zlib-compressed KTX2 files, same function, through `rusty_zlib`. Needs Rust 1.75. |
-| `tuning` | **no** | Development only. Re-opens the frozen encoder constants to `RUSTY_DDS_*` environment overrides for campaign sweeps. Never ship with it on — output would stop being a pure function of its inputs. |
+| `__tuning` | **no** | Development only. Re-opens the frozen encoder constants to `RUSTY_DDS_*` environment overrides for campaign sweeps. Never ship with it on — output would stop being a pure function of its inputs. |
 
 Always on: container R/W, zero-copy `DdsView`, `SubresourceId` / `surface()`,
 `decode_content()`, `UploadPlan` / `GpuFormat`.

@@ -65,8 +65,6 @@ subject matter, and no Microsoft code is included here.
 | `bcdec_rs` | MIT | BCn/BC6H decode core (optional, `decode` feature) |
 | `bitflags` | MIT OR Apache-2.0 | header flag types |
 | `byteorder` | MIT OR Unlicense | container field I/O |
-| `enum-primitive-derive` | MIT | format enum conversions |
-| `num-traits` | MIT OR Apache-2.0 | numeric traits |
 | `rusty_zlib` | Zlib | KTX 2.0 zlib (optional, `ktx2-zlib` feature) |
 
 Development and benchmarking only — never linked into a consumer's build:

@@ -26,7 +26,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::fmt;
 use std::io::{Read, Write};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PixelFormat {
     /// Size of this structure in bytes; set to 32
     pub size: u32,
@@ -231,7 +231,7 @@ bitflags! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FourCC(pub u32);
 
 // generate little-endian u32 from 4 bytes

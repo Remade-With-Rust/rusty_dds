@@ -309,9 +309,9 @@ mod popcnt {
 
     impl Popcnt {
         /// `Some` when the CPU reports POPCNT (with the development-only
-        /// `tuning` feature, `RUSTY_DDS_ASTC_NO_AVX2` also turns this off).
+        /// `__tuning` feature, `RUSTY_DDS_ASTC_NO_AVX2` also turns this off).
         pub(in crate::astc::encode) fn detect() -> Option<Self> {
-            #[cfg(feature = "tuning")]
+            #[cfg(feature = "__tuning")]
             if std::env::var_os("RUSTY_DDS_ASTC_NO_AVX2").is_some() {
                 return None;
             }
@@ -408,10 +408,10 @@ mod avx2 {
 
     impl Avx2 {
         /// `Some` when the CPU reports AVX2. With the development-only
-        /// `tuning` feature, `RUSTY_DDS_ASTC_NO_AVX2` set forces `None` (an
+        /// `__tuning` feature, `RUSTY_DDS_ASTC_NO_AVX2` set forces `None` (an
         /// A/B switch for the twins; a shipped build never reads it).
         pub(in crate::astc::encode) fn detect() -> Option<Self> {
-            #[cfg(feature = "tuning")]
+            #[cfg(feature = "__tuning")]
             if std::env::var_os("RUSTY_DDS_ASTC_NO_AVX2").is_some() {
                 return None;
             }

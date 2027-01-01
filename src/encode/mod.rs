@@ -28,8 +28,8 @@ use crate::{Dds, NewDxgiParams};
 /// Candidates are always legal BCn by construction, so decodability is never at
 /// risk — only the rate/quality point moves.
 ///
-/// Cost is roughly 3.5x encode time on the affected formats, and RDO encodes
-/// serially for determinism, so it is a cook-time setting.
+/// Cost is roughly 3.5x encode time on the affected formats, so it is a cook-time
+/// setting. Like every encode, the output is the same on any number of cores.
 ///
 /// ```
 /// use rusty_dds::{DecodeContent, EncodeLayout, Rdo};
@@ -465,12 +465,14 @@ fn encode_slice(
         DecodeContent::Bc5UNorm => encode_bc5_surface(rgba, width, height, false, out),
         DecodeContent::Bc5SNorm => encode_bc5_surface(rgba, width, height, true, out),
         DecodeContent::Bc7 => {
-            #[cfg(feature = "decode")]
-            {
-                let lambda = rdo.strength();
-                if lambda > 0.0 {
-                    return blocks::encode_image_bc7_rdo(rgba, width, height, lambda, out);
-                }
+            let lambda = rdo.strength();
+            if lambda > 0.0 {
+                // BC7 RDO measures candidates with the decoder. Without it the
+                // request is refused, not quietly ignored.
+                #[cfg(feature = "decode")]
+                return blocks::encode_image_bc7_rdo(rgba, width, height, lambda, out);
+                #[cfg(not(feature = "decode"))]
+                return Err(Error::UnsupportedFormat);
             }
             blocks::encode_image(rgba, width, height, 16, blocks::encode_bc7_mode6, out)
         }

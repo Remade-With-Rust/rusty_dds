@@ -82,9 +82,9 @@ impl AstcEncodeOptions {
 pub(crate) fn params(p: AstcPreset) -> Params {
     #[allow(unused_mut)]
     let mut prm = preset_params(p);
-    // DEVELOPMENT ONLY (feature `tuning`): sweep the search limits through
+    // DEVELOPMENT ONLY (feature `__tuning`): sweep the search limits through
     // RUSTY_DDS_ASTC_* environment variables. A shipped build never reads them.
-    #[cfg(feature = "tuning")]
+    #[cfg(feature = "__tuning")]
     {
         let get = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
         if let Some(v) = get("RUSTY_DDS_ASTC_PARTS") {

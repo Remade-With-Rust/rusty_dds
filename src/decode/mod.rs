@@ -14,7 +14,6 @@ pub(crate) mod float;
 mod interp_pack;
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 pub(crate) mod neon;
-pub mod reference;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) mod simd;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
@@ -26,6 +25,7 @@ use crate::content::{
 };
 use crate::error::Error;
 use crate::surface::SubresourceId;
+use crate::workers;
 use crate::DdsBase;
 pub use float::{DecodeOptions, SingleChannel};
 use float::{F32Kind, PlainFormat};
@@ -535,34 +535,11 @@ fn decode_ldr_widen(
         return run(0, rows_total, dst);
     }
 
-    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    });
-    let workers = cores.clamp(1, rows_total);
-    let base = rows_total / workers;
-    let extra = rows_total % workers;
-    std::thread::scope(|s| {
-        let mut rest: &mut [f32] = dst;
-        let mut start = 0usize;
-        let mut handles = Vec::with_capacity(workers);
-        for k in 0..workers {
-            let len = base + usize::from(k < extra);
-            let (r0, r1) = (start, start + len);
-            start = r1;
-            let px_rows = (r1 * bh).min(height as usize) - r0 * bh;
-            let (band, tail) = rest.split_at_mut(w * px_rows * 4);
-            rest = tail;
-            let run = &run;
-            handles.push(s.spawn(move || run(r0, r1, band)));
-        }
-        for h in handles {
-            h.join().map_err(|_| Error::OutOfBounds)??;
-        }
-        Ok(())
-    })
+    let ranges = workers::split(rows_total, workers::cores() * 4);
+    let jobs = workers::bands(dst, &ranges, w * bh * 4);
+    workers::run(jobs, |(r0, r1, band)| run(r0, r1, band))
+        .into_iter()
+        .collect()
 }
 
 impl<D: AsRef<[u8]>> DdsBase<D> {

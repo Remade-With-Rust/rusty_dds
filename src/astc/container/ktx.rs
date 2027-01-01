@@ -67,6 +67,7 @@ pub fn from_gl_internal_format(f: u32) -> Option<(AstcFootprint, bool)> {
 
 /// Encoding of an ASTC Vulkan format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VkAstcKind {
     Unorm,
     Srgb,

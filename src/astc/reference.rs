@@ -2,7 +2,7 @@
 //! specification, written for reading, with no caches and no SIMD.
 //!
 //! This is the oracle every fast path is gated against (byte-identical), in
-//! the same role as [`crate::reference`] plays for BCn. It is frozen once the
+//! the same role as the `bcdec_rs` tiling in the tests plays for BCn. It is frozen once the
 //! conformance gates pass; speed work happens in the surface drivers.
 //!
 //! Output rules (the six cells, matching ARM astcenc 5.7.1 bit for bit):

@@ -26,7 +26,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::fmt;
 use std::io::{Read, Write};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Header {
     // Size of this structure in bytes; set to 124
     // technically not required, we could take this out
@@ -152,7 +152,13 @@ impl Header {
             header.flags |= HeaderFlags::LINEARSIZE;
             let pitch_height = format.get_pitch_height();
             let raw_height = height.div_ceil(pitch_height);
-            header.linear_size = Some(pitch * raw_height * depth);
+            // The field is 32 bits in the file, so a larger level has no header.
+            header.linear_size = Some(
+                pitch
+                    .checked_mul(raw_height)
+                    .and_then(|n| n.checked_mul(depth))
+                    .ok_or(Error::OutOfBounds)?,
+            );
         } else {
             header.flags |= HeaderFlags::PITCH;
             header.pitch = Some(pitch);
@@ -214,7 +220,13 @@ impl Header {
             header.flags |= HeaderFlags::LINEARSIZE;
             let pitch_height = format.get_pitch_height();
             let raw_height = height.div_ceil(pitch_height);
-            header.linear_size = Some(pitch * raw_height * depth);
+            // The field is 32 bits in the file, so a larger level has no header.
+            header.linear_size = Some(
+                pitch
+                    .checked_mul(raw_height)
+                    .and_then(|n| n.checked_mul(depth))
+                    .ok_or(Error::OutOfBounds)?,
+            );
         } else {
             header.flags |= HeaderFlags::PITCH;
             header.pitch = Some(pitch);

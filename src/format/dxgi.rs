@@ -22,11 +22,10 @@
 
 use super::pixel_format::{FourCC, PixelFormat};
 use super::DataFormat;
-use enum_primitive_derive::Primitive;
 
-#[rustfmt::skip]
+crate::c_enum::c_enum! {
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Primitive)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 #[non_exhaustive]
 pub enum DxgiFormat {
@@ -194,7 +193,8 @@ pub enum DxgiFormat {
     ASTC_12X12_Typeless         = 185,
     ASTC_12X12_UNorm            = 186,
     ASTC_12X12_UNorm_sRGB       = 187,
-    Force_UInt                  = 0xffffffff_u32
+    Force_UInt                  = 0xffffffff_u32,
+}
 }
 
 impl DataFormat for DxgiFormat {
@@ -574,7 +574,6 @@ impl DxgiFormat {
     /// The ASTC DXGI value for a footprint (`UNORM` or `UNORM_SRGB`), if the
     /// footprint is 2D.
     pub fn from_astc(width: u32, height: u32, srgb: bool) -> Option<DxgiFormat> {
-        use num_traits::FromPrimitive;
         (133..=187u32)
             .step_by(4)
             .filter_map(DxgiFormat::from_u32)

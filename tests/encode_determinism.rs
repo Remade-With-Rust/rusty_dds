@@ -79,8 +79,12 @@ fn all_content() -> Vec<(&'static str, DecodeContent)> {
 }
 
 fn encode_hash(content: DecodeContent, quality: EncodeQuality, rdo: Rdo) -> u64 {
-    let px = source(W, H);
-    let layout = EncodeLayout::flat_2d(content, W, H)
+    encode_hash_at(W, H, content, quality, rdo)
+}
+
+fn encode_hash_at(w: u32, h: u32, content: DecodeContent, quality: EncodeQuality, rdo: Rdo) -> u64 {
+    let px = source(w, h);
+    let layout = EncodeLayout::flat_2d(content, w, h)
         .with_quality(quality)
         .with_rdo(rdo);
     let dds = Dds::encode_from_rgba8(&px, layout).expect("encode");
@@ -128,8 +132,7 @@ const FAST_HASHES: &[(&str, u64)] = &[
     ("bgra8", 0x969a5dcee4bd125a),
 ];
 
-/// RDO at a fixed lambda must also be deterministic (it encodes serially by
-/// design, precisely so that it is).
+/// RDO at a fixed lambda must also be deterministic.
 const RDO_HASHES: &[(&str, u64)] = &[
     // Moved with BC1_PCA_SEED: the RDO baseline encoder reaches the seed on
     // about 0.001 of blocks even on the fast path, so a handful of pass-1
@@ -139,6 +142,19 @@ const RDO_HASHES: &[(&str, u64)] = &[
     // -7.1% / -10.4% / -15.6% and +0.17 / +0.11 / -0.07.
     ("bc1", 0x7147d3d25c092b31),
     ("bc7", 0x84456f8b4e9df926),
+];
+
+/// 256x256: large enough that every format is split between threads. The machines
+/// that run this test have 1 (wasm32), 4 and 24 cores, so a payload that depends
+/// on the number of cores fails on one of them. Up to 0.11 the RDO ones did.
+const LARGE_HASHES: &[(&str, u64)] = &[
+    ("bc1", 0xb172a4dfe71b0707),
+    ("bc3", 0x737e4d6ebcdb26d0),
+    ("bc5u", 0xdd2bf118a28795f0),
+    ("bc7", 0x9e2e09ac40c3820c),
+    ("bc1 rdo 25", 0x898e13f9fc27ef47),
+    ("bc7 rdo 4", 0xd277e338a44f8b25),
+    ("bc7 rdo 50", 0xd277e338a44f8b25),
 ];
 
 fn check(label: &str, expected: &[(&str, u64)], got: &[(&str, u64)]) {
@@ -200,6 +216,25 @@ fn rdo_payloads_are_frozen() {
     check("Rdo", RDO_HASHES, &got);
 }
 
+#[test]
+fn large_payloads_are_frozen() {
+    use DecodeContent::{Bc1, Bc3, Bc5UNorm, Bc7};
+    let cases = [
+        ("bc1", Bc1, Rdo::Off),
+        ("bc3", Bc3, Rdo::Off),
+        ("bc5u", Bc5UNorm, Rdo::Off),
+        ("bc7", Bc7, Rdo::Off),
+        ("bc1 rdo 25", Bc1, Rdo::lambda(25.0)),
+        ("bc7 rdo 4", Bc7, Rdo::lambda(4.0)),
+        ("bc7 rdo 50", Bc7, Rdo::lambda(50.0)),
+    ];
+    let got: Vec<(&str, u64)> = cases
+        .into_iter()
+        .map(|(n, c, r)| (n, encode_hash_at(256, 256, c, EncodeQuality::Quality, r)))
+        .collect();
+    check("256x256", LARGE_HASHES, &got);
+}
+
 /// `Rdo::Off` and `Rdo::lambda(0.0)` are documented as byte-identical to the
 /// plain encoder. That is the claim the README makes; this is the proof.
 #[test]
@@ -222,25 +257,5 @@ fn encode_is_repeatable() {
         let a = encode_hash(content, EncodeQuality::Quality, Rdo::Off);
         let b = encode_hash(content, EncodeQuality::Quality, Rdo::Off);
         assert_eq!(a, b, "{name}: encode is not repeatable");
-    }
-}
-
-/// A size large enough to cross the 4096-block strip-parallel threshold must
-/// match the serial result. This is the gate on the `std::thread` scope path.
-#[test]
-fn parallel_and_serial_strips_agree() {
-    // 256x256 = 4096 blocks: at or above the parallel floor.
-    let big = source(256, 256);
-    // 64x64 = 256 blocks: always serial.
-    for content in [DecodeContent::Bc1, DecodeContent::Bc7] {
-        let par = Dds::encode_from_rgba8(&big, EncodeLayout::flat_2d(content, 256, 256))
-            .expect("encode 256");
-        let again = Dds::encode_from_rgba8(&big, EncodeLayout::flat_2d(content, 256, 256))
-            .expect("encode 256");
-        assert_eq!(
-            fnv1a(&par.data),
-            fnv1a(&again.data),
-            "{content:?}: strip-parallel encode is not deterministic"
-        );
     }
 }

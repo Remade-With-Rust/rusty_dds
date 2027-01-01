@@ -9,6 +9,7 @@ use crate::DdsBase;
 /// For volumes (`depth > 1`), slices are stacked in order `z = 0 .. depth-1`,
 /// each `width * height * 4` bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ImageRgba8 {
     pub width: u32,
     pub height: u32,
@@ -22,6 +23,7 @@ pub struct ImageRgba8 {
 /// For volumes (`depth > 1`), slices are stacked in order `z = 0 .. depth-1`,
 /// each `width * height * 4` floats. BC6H carries no alpha; A is `1.0`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ImageRgbaF32 {
     pub width: u32,
     pub height: u32,
@@ -50,7 +52,35 @@ impl HdrDecodeContent {
     }
 }
 
+impl ImageRgbaF32 {
+    /// An image from its dimensions and tightly packed pixels.
+    ///
+    /// `pixels` should hold `width * height * depth * 4` floats. Nothing is
+    /// checked here.
+    pub fn new(width: u32, height: u32, depth: u32, pixels: Vec<f32>) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+            pixels,
+        }
+    }
+}
+
 impl ImageRgba8 {
+    /// An image from its dimensions and tightly packed pixels.
+    ///
+    /// `pixels` should hold `width * height * depth * 4` bytes. Nothing is
+    /// checked here: the encoder checks the length when it gets the image.
+    pub fn new(width: u32, height: u32, depth: u32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+            pixels,
+        }
+    }
+
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         self.pixel3(x, y, 0)
     }
@@ -59,14 +89,9 @@ impl ImageRgba8 {
         if x >= self.width || y >= self.height || z >= self.depth {
             return None;
         }
-        let slice = (self.width * self.height * 4) as usize;
-        let i = z as usize * slice + ((y * self.width + x) * 4) as usize;
-        Some([
-            self.pixels[i],
-            self.pixels[i + 1],
-            self.pixels[i + 2],
-            self.pixels[i + 3],
-        ])
+        let (w, h) = (self.width as usize, self.height as usize);
+        let i = ((z as usize * h + y as usize) * w + x as usize) * 4;
+        self.pixels.get(i..i + 4)?.try_into().ok()
     }
 }
 
