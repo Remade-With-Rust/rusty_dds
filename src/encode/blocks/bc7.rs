@@ -1156,7 +1156,7 @@ pub(super) fn ls_endpoints_mode6_scalar(
     let mut b0 = [0.0f32; 4];
     let mut b1 = [0.0f32; 4];
     for i in 0..16 {
-        // See the mode-5 solve: a no-op mask that lets the compiler retire the
+        // A no-op mask on a 4-bit index: it lets the compiler retire the
         // bounds check. Mode-6 indices are 4-bit.
         debug_assert!(indices[i] < 16);
         let w = W[(indices[i] & 15) as usize];

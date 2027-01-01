@@ -471,13 +471,178 @@ unsafe fn sum_epi32(v: __m256i) -> i32 {
     _mm_cvtsi128_si32(_mm_hadd_epi32(s, s))
 }
 
+/// Shuffle controls for [`alpha_neighbours`]. `WORD[v]` repeats 16-bit lane `v`
+/// over a 128-bit lane and `BYTE[v]` its low byte.
+const WORD: [[u8; 16]; 6] = splat_controls(1);
+const BYTE: [[u8; 16]; 6] = splat_controls(0);
+
+const fn splat_controls(high: u8) -> [[u8; 16]; 6] {
+    let mut t = [[0u8; 16]; 6];
+    let mut v = 0;
+    while v < 6 {
+        let mut i = 0;
+        while i < 16 {
+            t[v][i] = 2 * v as u8 + (i as u8 & high);
+            i += 1;
+        }
+        v += 1;
+    }
+    t
+}
+
+/// One first endpoint for both candidates of a register.
+static ROW_WORD: [[[u8; 16]; 2]; 5] = [
+    [WORD[0], WORD[0]],
+    [WORD[1], WORD[1]],
+    [WORD[2], WORD[2]],
+    [WORD[3], WORD[3]],
+    [WORD[4], WORD[4]],
+];
+static ROW_BYTE: [[[u8; 16]; 2]; 5] = [
+    [BYTE[0], BYTE[0]],
+    [BYTE[1], BYTE[1]],
+    [BYTE[2], BYTE[2]],
+    [BYTE[3], BYTE[3]],
+    [BYTE[4], BYTE[4]],
+];
+/// Two consecutive second endpoints, one per candidate.
+static COL_WORD: [[[u8; 16]; 2]; 3] = [[WORD[0], WORD[1]], [WORD[2], WORD[3]], [WORD[4], WORD[5]]];
+static COL_BYTE: [[[u8; 16]; 2]; 3] = [[BYTE[0], BYTE[1]], [BYTE[2], BYTE[3]], [BYTE[4], BYTE[5]]];
+
+/// `1 + 8 * row + col` for the lanes a row's errors end up in.
+static ALPHA_TAGS: [[i32; 8]; 5] = {
+    let col = [0, 2, 4, 4, 1, 3, 5, 5];
+    let mut t = [[0i32; 8]; 5];
+    let mut n = 0;
+    while n < 40 {
+        t[n / 8][n % 8] = (1 + n / 8 * 8 + col[n % 8]) as i32;
+        n += 1;
+    }
+    t
+};
+
+/// The best of the endpoint pairs within two steps of `(s0, s1)`, which must be
+/// the samples' own maximum and minimum: `(row, col, error)`, counted from the
+/// smallest value of each endpoint. Scan order decides a tie. The centre is
+/// scored too; it cannot beat its own error.
+///
+/// # Two candidates per register
+///
+/// Each 128-bit lane is one candidate with its sixteen samples as bytes. Bytes
+/// are enough because both ends lie next to the samples' range: the nearest
+/// entry is never more than 44 away in mode 5 or 19 in mode 4 (checked over
+/// every reachable pair). Distances are taken with saturating signed
+/// subtraction, exact below 127 and at least 127 otherwise, so a far entry can
+/// never pass for the nearest. And sixteen squares of at most 44 total 30_976,
+/// which i16 holds.
+///
+/// The first and last palette entries are the endpoints themselves, so their
+/// distances are shared along a row and a column.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn alpha_neighbours<const N: usize>(
+    samples: __m128i,
+    s0: i32,
+    s1: i32,
+    top: i32,
+) -> (i32, i32, i32) {
+    let sb = _mm256_broadcastsi128_si256(_mm_xor_si128(samples, _mm_set1_epi8(-128)));
+    let (lo0, hi0) = ((s0 - 2).max(0), (s0 + 2).min(top));
+    let (lo1, hi1) = ((s1 - 2).max(0), (s1 + 2).min(top));
+    // The values an endpoint walks, expanded to eight bits. Past the last one
+    // it repeats, and a repeat always loses to its first copy.
+    let ends = |lo: i32, hi: i32| {
+        let v = _mm_min_epi16(
+            _mm_add_epi16(
+                _mm_set1_epi16(lo as i16),
+                _mm_setr_epi16(0, 1, 2, 3, 4, 5, 5, 5),
+            ),
+            _mm_set1_epi16(hi as i16),
+        );
+        _mm256_broadcastsi128_si256(if N == 8 {
+            _mm_or_si128(_mm_slli_epi16::<2>(v), _mm_srli_epi16::<4>(v))
+        } else {
+            v
+        })
+    };
+    let (u0, u1) = (ends(lo0, hi0), ends(lo1, hi1));
+    let bias = _mm256_set1_epi16(0x80);
+    let (b0, b1) = (_mm256_xor_si256(u0, bias), _mm256_xor_si256(u1, bias));
+    let w = _mm256_broadcastsi128_si256(if N == 8 {
+        _mm_setr_epi16(0, 9, 18, 27, 37, 46, 55, 64)
+    } else {
+        _mm_setr_epi16(0, 21, 43, 64, 0, 0, 0, 0)
+    });
+    let wc = _mm256_sub_epi16(_mm256_set1_epi16(64), w);
+    let ctl = |t: &[[u8; 16]; 2]| _mm256_loadu_si256(t.as_ptr() as *const __m256i);
+    let dist = |p: __m256i| _mm256_abs_epi8(_mm256_subs_epi8(p, sb));
+
+    // Per pair of columns: `w * u1`, and the distance to `u1`.
+    let column = |j: usize| {
+        (
+            _mm256_mullo_epi16(_mm256_shuffle_epi8(u1, ctl(&COL_WORD[j])), w),
+            dist(_mm256_shuffle_epi8(b1, ctl(&COL_BYTE[j]))),
+        )
+    };
+    let (c0, c1) = (column(0), column(1));
+    // A clamped endpoint walks three or four values, which two pairs cover.
+    let wide = hi1 - lo1 == 4;
+    let c2 = if wide { column(2) } else { c1 };
+
+    let ones = _mm256_set1_epi16(1);
+    let mut best = _mm256_set1_epi32(i32::MAX);
+    for r in 0..=(hi0 - lo0) as usize {
+        // `(64 - w) * u0 + 32`, less 128 * 64: the palette comes out with its
+        // sign bit flipped, like the samples.
+        let base = _mm256_add_epi16(
+            _mm256_mullo_epi16(_mm256_shuffle_epi8(u0, ctl(&ROW_WORD[r])), wc),
+            _mm256_set1_epi16(32 - 8192),
+        );
+        let d0 = dist(_mm256_shuffle_epi8(b0, ctl(&ROW_BYTE[r])));
+        // Squared errors of two candidates, eight partial sums each.
+        macro_rules! score {
+            ($c:expr) => {{
+                let (wu1, d1) = $c;
+                let p = _mm256_srai_epi16::<6>(_mm256_add_epi16(base, wu1));
+                let p = _mm256_packs_epi16(p, p);
+                let mut mn = _mm256_min_epu8(d0, d1);
+                for k in 1..N as i8 - 1 {
+                    let d = dist(_mm256_shuffle_epi8(p, _mm256_set1_epi8(k)));
+                    mn = _mm256_min_epu8(mn, d);
+                }
+                _mm256_maddubs_epi16(mn, mn)
+            }};
+        }
+        let h01 = _mm256_hadd_epi16(score!(c0), score!(c1));
+        // Without a third pair the first two are repeated, under higher tags.
+        let h2 = if wide {
+            let s = score!(c2);
+            _mm256_hadd_epi16(s, s)
+        } else {
+            h01
+        };
+        let e = _mm256_madd_epi16(_mm256_hadd_epi16(h01, h2), ones);
+        let key = _mm256_add_epi32(
+            _mm256_slli_epi32::<6>(e),
+            _mm256_loadu_si256(ALPHA_TAGS[r].as_ptr() as *const __m256i),
+        );
+        best = _mm256_min_epi32(best, key);
+    }
+    let m = _mm_min_epi32(
+        _mm256_castsi256_si128(best),
+        _mm256_extracti128_si256::<1>(best),
+    );
+    let m = _mm_min_epi32(m, _mm_shuffle_epi32::<0b01_00_11_10>(m));
+    let m = _mm_cvtsi128_si32(_mm_min_epi32(m, _mm_shuffle_epi32::<0b10_11_00_01>(m)));
+    let at = (m & 63) - 1;
+    (at >> 3, at & 7, m >> 6)
+}
+
 #[target_feature(enable = "avx2")]
 unsafe fn alpha_search_impl<const N: usize>(
     pixels: &[[u8; 4]; 16],
     err_limit: i32,
 ) -> Option<AlphaFit> {
-    const W2: [i32; 4] = [0, 21, 43, 64];
-    const W3: [i32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
     let src = pixels.as_ptr() as *const u8;
     // The alpha channel as sixteen 16-bit lanes in pixel order.
     let ld =
@@ -505,27 +670,10 @@ unsafe fn alpha_search_impl<const N: usize>(
     let (mut e0, mut e1, mut err) = (s0, s1, seed_err);
 
     if seed_err > 0 {
-        // The error of a pair needs only each sample's smallest distance, so
-        // the indices wait until the winner is known. Endpoint VALUES are
-        // walked, because offsets that clamp together are one candidate.
-        for c0 in (s0 - 2).max(0)..=(s0 + 2).min(top) {
-            for c1 in (s1 - 2).max(0)..=(s1 + 2).min(top) {
-                if c0 == s0 && c1 == s1 {
-                    continue;
-                }
-                let (u0, u1) = (alpha_endpoint::<N>(c0), alpha_endpoint::<N>(c1));
-                let mut mn = _mm256_set1_epi16(i16::MAX);
-                for k in 0..N {
-                    let w = if N == 8 { W3[k] } else { W2[k] };
-                    let p = ((64 - w) * u0 + w * u1 + 32) >> 6;
-                    let d = _mm256_abs_epi16(_mm256_sub_epi16(_mm256_set1_epi16(p as i16), sv));
-                    mn = _mm256_min_epi16(mn, d);
-                }
-                let e = sum_epi32(_mm256_madd_epi16(mn, mn));
-                if e < err {
-                    (e0, e1, err) = (c0, c1, e);
-                }
-            }
+        let samples = _mm_packus_epi16(a, b);
+        let (row, col, e) = alpha_neighbours::<N>(samples, s0, s1, top);
+        if e < seed_err {
+            (e0, e1, err) = ((s0 - 2).max(0) + row, (s1 - 2).max(0) + col, e);
         }
     }
     if err >= err_limit {
