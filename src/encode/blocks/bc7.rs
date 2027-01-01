@@ -120,8 +120,8 @@ pub(super) const W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
 ///
 /// Rotations get their own set, because rotated pixels are different pixels.
 pub(super) struct ColorSeeds {
-    extrema: ([u8; 3], [u8; 3]),
-    cminmax: ([u8; 3], [u8; 3]),
+    pub(super) extrema: ([u8; 3], [u8; 3]),
+    pub(super) cminmax: ([u8; 3], [u8; 3]),
     /// Computed on FIRST USE, not on construction — see [`ColorSeeds::pca`].
     pca: std::cell::OnceCell<Option<([u8; 3], [u8; 3])>>,
 }
@@ -163,7 +163,7 @@ impl ColorSeeds {
     /// across threads, so there is nothing to synchronise and no atomic to pay
     /// for. Caching still matters because modes 4 and 5 share one seed set at
     /// rotation 0, which is the whole reason this struct exists.
-    fn pca(&self, pixels: &[[u8; 4]; 16]) -> Option<([u8; 3], [u8; 3])> {
+    pub(super) fn pca(&self, pixels: &[[u8; 4]; 16]) -> Option<([u8; 3], [u8; 3])> {
         #[cfg(test)]
         if self.pca.get().is_none() {
             probe_counters::PCA_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -324,7 +324,24 @@ pub(super) fn pair_key(a: u32, b: u32) -> u64 {
 /// is zero no later candidate can be strictly better. And a candidate that
 /// quantizes to endpoints already tried, in either order, builds the same
 /// palette (`W2` is symmetric), so its error cannot be strictly smaller either.
+///
+/// The AVX2 arm is one kernel for the whole search: the pixels are loaded and
+/// their squares summed once, not once per candidate.
 pub(super) fn color_search<const SH: u32>(pixels: &[[u8; 4]; 16], seeds: &ColorSeeds) -> ColorFit {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        return simd::bc7::color_search_avx2::<SH>(pixels, seeds);
+    }
+    color_search_scalar::<SH>(pixels, seeds)
+}
+
+/// Kept OUT of line: the fallback arm of an AVX2 dispatch.
+#[cold]
+#[inline(never)]
+pub(super) fn color_search_scalar<const SH: u32>(
+    pixels: &[[u8; 4]; 16],
+    seeds: &ColorSeeds,
+) -> ColorFit {
     let quantize = |(a, b)| (quantize_rgb::<SH>(a), quantize_rgb::<SH>(b));
     let (q0, q1) = quantize(seeds.extrema);
     let mut best = fit_color::<SH>(pixels, q0, q1);
@@ -336,7 +353,7 @@ pub(super) fn color_search<const SH: u32>(pixels: &[[u8; 4]; 16], seeds: &ColorS
         let cand = match step {
             1 => Some(seeds.cminmax),
             2 => seeds.pca(pixels),
-            _ => ls_endpoints_mode5(pixels, best.table),
+            _ => ls_endpoints_mode5_scalar(pixels, best.table),
         };
         let Some(cand) = cand else {
             continue;
@@ -362,37 +379,9 @@ pub(super) fn unquant6(v: u8) -> u8 {
     (v << 2) | (v >> 4)
 }
 
-#[allow(clippy::type_complexity)]
-/// Nearest of four RGB palette entries for sixteen pixels.
-///
-/// This scan is character-for-character [`super::bc1::bc1_fit_4color_scalar`] —
-/// same `sqr_rgb`, same strict `<`, same lowest-index tie-break — so modes 4 and
-/// 5 reuse that kernel and the 200 000-case oracle that already guards it,
-/// rather than growing a third copy. The output is BC1's packed 2-bit table.
-///
-/// A doubling probe puts the four mode-4/5 fits at **~24% of BC7 encode**.
-#[inline]
-fn fit_indices_rgb4(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> (u32, i32) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        // `i32::MAX` disables the abort: the largest possible error is
-        // 16 * 3 * 255^2 = 3_121_200, so `Some` is guaranteed here.
-        if let Some(fit) = simd::bc1_fit_4color_avx2(pixels, pal, i32::MAX) {
-            return fit;
-        }
-    }
-    fit_indices_rgb4_scalar(pixels, pal)
-}
-
-/// The scalar arm of [`fit_indices_rgb4`], kept OUT of line.
-///
-/// Sixteen pixels against four palette entries unrolls to 600 instructions,
-/// not one of them a vector op — and because the dispatch is `#[inline]`, every
-/// one of those went into EVERY call site. The mode-4/5 fits are about 24% of
-/// BC7 encode, so this was the fallback bloating the hot BC7 bodies on machines
-/// that never run it.
-#[cold]
-#[inline(never)]
+/// Nearest of four RGB palette entries for sixteen pixels: the packed 2-bit
+/// index table and the total squared error. Strict `<`, so the lowest index
+/// wins a tie.
 fn fit_indices_rgb4_scalar(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> (u32, i32) {
     let mut table = 0u32;
     let mut err = 0i32;
@@ -475,7 +464,7 @@ pub(super) fn fit_color<const SH: u32>(pixels: &[[u8; 4]; 16], q0: u32, q1: u32)
             pal[k][c] = (((64 - w) * c0[c] as u32 + w * c1[c] as u32 + 32) / 64) as u8;
         }
     }
-    let (table, err) = fit_indices_rgb4(pixels, &pal);
+    let (table, err) = fit_indices_rgb4_scalar(pixels, &pal);
     ColorFit { q0, q1, table, err }.anchored()
 }
 
@@ -525,23 +514,12 @@ pub(super) fn pack_bc7_mode4(color: &ColorFit, a0: u8, a1: u8, a_idx: &[u8; 16])
 
 /// LS endpoints for the 2-bit color indices (same normal equations as the
 /// mode-6 refine, W2 weights, RGB only).
-pub(super) fn ls_endpoints_mode5(pixels: &[[u8; 4]; 16], table: u32) -> Option<([u8; 3], [u8; 3])> {
-    #[cfg(test)]
-    probe_counters::LS_MODE5.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        return simd::bc7::ls_color_avx2(pixels, table);
-    }
-    ls_endpoints_mode5_scalar(pixels, table)
-}
-
-/// Kept OUT of line: the fallback arm of an AVX2 dispatch.
-#[cold]
-#[inline(never)]
 pub(super) fn ls_endpoints_mode5_scalar(
     pixels: &[[u8; 4]; 16],
     table: u32,
 ) -> Option<([u8; 3], [u8; 3])> {
+    #[cfg(test)]
+    probe_counters::LS_MODE5.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     const WF: [f32; 4] = [0.0, 21.0 / 64.0, 43.0 / 64.0, 1.0];
     let mut a00 = 0f32;
     let mut a01 = 0f32;

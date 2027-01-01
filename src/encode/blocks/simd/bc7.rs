@@ -6,6 +6,7 @@
 use std::arch::x86_64::*;
 
 use super::has_avx2;
+use crate::encode::blocks::bc7::{pair_key, quantize_rgb, unquantize_rgb, ColorFit, ColorSeeds};
 
 /// Pixel held by each 32-bit lane after `hadd(madd(a), madd(b))`, for pixels
 /// 0..8 (first row) and 8..16 (second row).
@@ -138,23 +139,174 @@ pub(in crate::encode::blocks) fn ls_mode6_avx2(
     Some((e0.to_le_bytes(), e1.to_le_bytes()))
 }
 
+/// `W2`, one weight per palette entry, repeated for its four channels.
+static W2_REP: [i16; 16] = [0, 0, 0, 0, 21, 21, 21, 21, 43, 43, 43, 43, 64, 64, 64, 64];
+
+/// The mode-4 (`SH` = 3) or mode-5 (`SH` = 1) colour search. Twin of
+/// `color_search_scalar`: same candidates, same order, same strict `<`.
+pub(in crate::encode::blocks) fn color_search_avx2<const SH: u32>(
+    pixels: &[[u8; 4]; 16],
+    seeds: &ColorSeeds,
+) -> ColorFit {
+    debug_assert!(has_avx2());
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above); every load is
+    // unaligned and inside its fixed-size array.
+    unsafe { color_search_impl::<SH>(pixels, seeds) }
+}
+
+/// # The fit
+///
+/// `sum (p - q)^2` is expanded to `p^2 - 2pq + q^2`. The first term is the same
+/// for all four entries, so the nearest entry minimises `4(q^2 - 2pq) + k`; the
+/// entry number `k` in the low bits keeps the lowest index on a tie. The `p^2`
+/// of the block is added once to the total. Alpha never contributes: the
+/// palette's fourth channel is zero.
+#[target_feature(enable = "avx2")]
+unsafe fn color_search_impl<const SH: u32>(pixels: &[[u8; 4]; 16], seeds: &ColorSeeds) -> ColorFit {
+    let src = pixels.as_ptr() as *const u8;
+    let ld = |off: usize| _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(off) as *const __m128i));
+    let (p0, p1, p2, p3) = (ld(0), ld(16), ld(32), ld(48));
+    let rgb = _mm256_set1_epi64x(0x0000_FFFF_FFFF_FFFF);
+    let sq = |p: __m256i| {
+        let m = _mm256_and_si256(p, rgb);
+        _mm256_madd_epi16(m, m)
+    };
+    let psq = _mm256_add_epi32(
+        _mm256_add_epi32(sq(p0), sq(p1)),
+        _mm256_add_epi32(sq(p2), sq(p3)),
+    );
+    let w = _mm256_loadu_si256(W2_REP.as_ptr() as *const __m256i);
+
+    let mut best = ColorFit {
+        q0: 0,
+        q1: 0,
+        table: 0,
+        err: i32::MAX,
+    };
+    // No key reaches `u64::MAX`: endpoint words stay below 2^24.
+    let mut tried = [u64::MAX; 3];
+    let mut step = 0usize;
+    loop {
+        let (e0, e1) = match step {
+            0 => seeds.extrema,
+            1 => seeds.cminmax,
+            2 => match seeds.pca(pixels) {
+                Some(s) => s,
+                None => {
+                    step = 3;
+                    continue;
+                }
+            },
+            _ => {
+                // The refit reads the table, and ties make a flipped table a
+                // different problem: settle the anchor first, as the scalar does.
+                best = best.anchored();
+                match ls_color_impl(pixels, best.table) {
+                    Some((a, b)) => {
+                        let ([a0, a1, a2, _], [b0, b1, b2, _]) = (a.to_le_bytes(), b.to_le_bytes());
+                        ([a0, a1, a2], [b0, b1, b2])
+                    }
+                    None => break,
+                }
+            }
+        };
+        let (q0, q1) = (quantize_rgb::<SH>(e0), quantize_rgb::<SH>(e1));
+        let key = pair_key(q0, q1);
+        if key != tried[0] && key != tried[1] && key != tried[2] {
+            if step < 3 {
+                tried[step] = key;
+            }
+
+            // Palette, `(64 * c0 + 32 + w * (c1 - c0)) >> 6`: the sum is a
+            // convex combination plus 32, so i16 holds it and it is never
+            // negative.
+            let c0 = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(unquantize_rgb::<SH>(q0) as i32));
+            let c1 = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(unquantize_rgb::<SH>(q1) as i32));
+            let base =
+                _mm256_broadcastq_epi64(_mm_add_epi16(_mm_slli_epi16::<6>(c0), _mm_set1_epi16(32)));
+            let delta = _mm256_broadcastq_epi64(_mm_sub_epi16(c1, c0));
+            let q = _mm256_srli_epi16::<6>(_mm256_add_epi16(base, _mm256_mullo_epi16(delta, w)));
+            // `4 * q^2 + k`, twice in quadword `k`; `8 * q` of entry `k` is
+            // quadword `k` of its own register.
+            let qq = _mm256_madd_epi16(q, q);
+            let qq = _mm256_add_epi32(
+                _mm256_slli_epi32::<2>(_mm256_hadd_epi32(qq, qq)),
+                _mm256_setr_epi32(0, 1, 0, 1, 2, 3, 2, 3),
+            );
+            let qq = _mm256_unpacklo_epi32(qq, qq);
+            let q8 = _mm256_slli_epi16::<3>(q);
+
+            // Lanes come out of `hadd` in the order 0 1 4 5 2 3 6 7.
+            macro_rules! entry {
+                ($imm:literal) => {{
+                    let pv = _mm256_permute4x64_epi64::<$imm>(q8);
+                    let cv = _mm256_permute4x64_epi64::<$imm>(qq);
+                    (
+                        _mm256_sub_epi32(
+                            cv,
+                            _mm256_hadd_epi32(_mm256_madd_epi16(p0, pv), _mm256_madd_epi16(p1, pv)),
+                        ),
+                        _mm256_sub_epi32(
+                            cv,
+                            _mm256_hadd_epi32(_mm256_madd_epi16(p2, pv), _mm256_madd_epi16(p3, pv)),
+                        ),
+                    )
+                }};
+            }
+            let (a0, b0) = entry!(0b00_00_00_00);
+            let (a1, b1) = entry!(0b01_01_01_01);
+            let (a2, b2) = entry!(0b10_10_10_10);
+            let (a3, b3) = entry!(0b11_11_11_11);
+            let lo = _mm256_min_epi32(_mm256_min_epi32(a0, a1), _mm256_min_epi32(a2, a3));
+            let hi = _mm256_min_epi32(_mm256_min_epi32(b0, b1), _mm256_min_epi32(b2, b3));
+
+            // The arithmetic shift drops the tag, for negative values too.
+            let s = _mm256_add_epi32(
+                _mm256_add_epi32(_mm256_srai_epi32::<2>(lo), _mm256_srai_epi32::<2>(hi)),
+                psq,
+            );
+            let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            let s = _mm_hadd_epi32(s, s);
+            let err = _mm_cvtsi128_si32(_mm_hadd_epi32(s, s));
+
+            if err < best.err {
+                // Sixteen indices to two bits each: adjacent pixels pair up in
+                // `madd`, then each pair shifts to its own four bits.
+                let three = _mm256_set1_epi32(3);
+                let ix =
+                    _mm256_packs_epi32(_mm256_and_si256(lo, three), _mm256_and_si256(hi, three));
+                let n = _mm256_sllv_epi32(
+                    _mm256_madd_epi16(ix, _mm256_set1_epi32(0x0004_0001)),
+                    _mm256_setr_epi32(0, 8, 16, 24, 4, 12, 20, 28),
+                );
+                let n = _mm_or_si128(_mm256_castsi256_si128(n), _mm256_extracti128_si256::<1>(n));
+                let n = _mm_or_si128(n, _mm_unpackhi_epi64(n, n));
+                let n = _mm_or_si128(n, _mm_shuffle_epi32::<0b01_01_01_01>(n));
+                best = ColorFit {
+                    q0,
+                    q1,
+                    table: _mm_cvtsi128_si32(n) as u32,
+                    err,
+                };
+            }
+        }
+        // A zero error cannot be improved on.
+        if best.err == 0 || step == 3 {
+            break;
+        }
+        step += 1;
+    }
+    best.anchored()
+}
+
 /// Least-squares endpoints of a mode-4/5 colour index table (two bits per
 /// pixel); `None` when the normal equations are singular. Twin of
 /// `ls_endpoints_mode5_scalar`.
-#[allow(clippy::type_complexity)]
-pub(in crate::encode::blocks) fn ls_color_avx2(
-    pixels: &[[u8; 4]; 16],
-    table: u32,
-) -> Option<([u8; 3], [u8; 3])> {
-    debug_assert!(has_avx2());
-    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above).
-    let (e0, e1) = unsafe { ls_color_impl(pixels, table)? };
-    let ([r0, g0, b0, _], [r1, g1, b1, _]) = (e0.to_le_bytes(), e1.to_le_bytes());
-    Some(([r0, g0, b0], [r1, g1, b1]))
-}
-
 #[target_feature(enable = "avx2")]
 unsafe fn ls_color_impl(pixels: &[[u8; 4]; 16], table: u32) -> Option<(u32, u32)> {
+    #[cfg(test)]
+    crate::encode::blocks::bc7::probe_counters::LS_MODE5
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Spread the table to one nibble (two indices) per byte, then look up the
     // `W2` weight of each half of the nibble.
     let t = _mm_cvtsi32_si128(table as i32);
@@ -322,6 +474,36 @@ mod tests {
     }
 
     #[test]
+    fn color_search_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut r = Rng(0xC010_45EA_2C40_0001);
+        for case in 0..CASES {
+            let mut px = block(&mut r, case);
+            if case % 3 == 0 {
+                // Grey and single-channel blocks: seeds collapse or swap.
+                let c = r.below(3) as usize;
+                for p in px.iter_mut() {
+                    *p = [p[c], if c == 0 { p[c] } else { 9 }, p[c], p[3]];
+                }
+            }
+            // Separate seed sets, so that each arm builds its own.
+            let (a, b) = (ColorSeeds::new(&px), ColorSeeds::new(&px));
+            assert_eq!(
+                color_search_avx2::<3>(&px, &a),
+                scalar::color_search_scalar::<3>(&px, &b),
+                "mode 4 case {case} {px:?}"
+            );
+            assert_eq!(
+                color_search_avx2::<1>(&px, &a),
+                scalar::color_search_scalar::<1>(&px, &b),
+                "mode 5 case {case} {px:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ls_color_matches_scalar() {
         if !has_avx2() {
             return;
@@ -331,8 +513,13 @@ mod tests {
             let px = block(&mut r, case);
             let idx = index_set(&mut r, 4);
             let table = (0..16).fold(0u32, |t, i| t | (idx[i] as u32) << (2 * i));
+            // SAFETY: AVX2 checked above.
+            let got = unsafe { ls_color_impl(&px, table) }.map(|(a, b)| {
+                let ([a0, a1, a2, _], [b0, b1, b2, _]) = (a.to_le_bytes(), b.to_le_bytes());
+                ([a0, a1, a2], [b0, b1, b2])
+            });
             assert_eq!(
-                ls_color_avx2(&px, table),
+                got,
                 scalar::ls_endpoints_mode5_scalar(&px, table),
                 "case {case} {px:?} {table:08x}"
             );
