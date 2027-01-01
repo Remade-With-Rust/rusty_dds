@@ -329,13 +329,13 @@ pub(super) fn refine_alpha_u(
     if do_ls {
         // Iterate LS -> index refit while SSE keeps falling (BC1-refine shape).
         for _ in 0..4 {
-            let Some((r0, r1)) = ls_alpha_endpoints_u(samples, best) else {
+            let Some((r0, r1)) = ls_alpha_endpoints::<false>(samples, best) else {
                 break;
             };
             let prev = *best_err;
             let mut c = Cands::<2>::new();
-            c.push(r0 as i32, r1 as i32);
-            c.push(r1 as i32, r0 as i32);
+            c.push(r0, r1);
+            c.push(r1, r0);
             c.search::<false>(samples, best, best_err);
             if *best_err == 0 {
                 return;
@@ -666,17 +666,39 @@ fn pack_alpha_indices_err_scalar(
     Some((indices, err))
 }
 
-/// Least-squares endpoints from current indices (6-lerp weights). Falls back to None on 4-lerp.
+/// Least-squares endpoints from current indices (6-lerp weights), in the
+/// block's own domain. Falls back to None on 4-lerp.
+fn ls_alpha_endpoints<const SIGNED: bool>(
+    samples: &[u8; 16],
+    block: &[u8; 8],
+) -> Option<(i32, i32)> {
+    let six = if SIGNED {
+        block[0] as i8 > block[1] as i8
+    } else {
+        block[0] > block[1]
+    };
+    if !six {
+        return None; // 4-lerp uses sentinel entries — skip LS.
+    }
+    let bits = alpha_index_bits(block);
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        return simd::alpha::alpha_ls_avx2::<SIGNED>(samples, bits);
+    }
+    if SIGNED {
+        ls_alpha_endpoints_s_scalar(samples, bits)
+    } else {
+        ls_alpha_endpoints_u_scalar(samples, bits)
+    }
+}
+
+/// Kept OUT of line: the fallback arm of an AVX2 dispatch, and its oracle.
+#[cold]
+#[inline(never)]
 // Hot kernel: the indexed loop is the instruction-count-tuned form; not
 // restructured for a style lint.
 #[allow(clippy::needless_range_loop)]
-pub(super) fn ls_alpha_endpoints_u(samples: &[u8; 16], block: &[u8; 8]) -> Option<(u8, u8)> {
-    let a0 = block[0];
-    let a1 = block[1];
-    if a0 <= a1 {
-        return None; // 4-lerp uses 0/255 sentinels — skip LS.
-    }
-    let bits = alpha_index_bits(block);
+pub(super) fn ls_alpha_endpoints_u_scalar(samples: &[u8; 16], bits: u64) -> Option<(i32, i32)> {
     // BC4 6-lerp: idx 0→e0, 1→e1, 2..7 → (6..1)*e0 + (1..6)*e1 over 7.
     const W: [f32; 8] = [
         0.0,
@@ -709,7 +731,10 @@ pub(super) fn ls_alpha_endpoints_u(samples: &[u8; 16], block: &[u8; 8]) -> Optio
     }
     let e0 = (sx * sw2 - sxw * sw) / det;
     let e1 = (n * sxw - sw * sx) / det;
-    Some((super::round_clamp_u8(e0), super::round_clamp_u8(e1)))
+    Some((
+        super::round_clamp_u8(e0) as i32,
+        super::round_clamp_u8(e1) as i32,
+    ))
 }
 
 /// Integer UNORM→SNORM matching `round(((u/255)*2-1)*127)` clamped to [-127,127].
@@ -820,12 +845,11 @@ pub(super) fn encode_alpha_block_signed_presweep(
         let (block, err) = fit_extremes::<true>(&samples, lo, hi);
         return (block, err, lo, hi, span, 0);
     }
-    let vals = samples.map(unorm_u8_to_snorm_i32);
     // Fast reads neither the count nor the values.
     let (n_unique, uniq) = if fast {
         (0, [0i32; 16])
     } else {
-        unique_values_s_capped(&vals, 5)
+        unique_values_s_capped(&samples.map(unorm_u8_to_snorm_i32), 5)
     };
     let (mut best, mut best_err) = seed_alpha::<true>(&samples, lo, hi, n_unique > 5 && span > 4);
     // Every later step only replaces `best` on a strictly smaller error.
@@ -836,7 +860,7 @@ pub(super) fn encode_alpha_block_signed_presweep(
         let uniq = &uniq[..n_unique];
         consider_unique_pairs::<true, _>(&samples, uniq, (lo, hi), &mut best, &mut best_err);
     }
-    refine_alpha_s(&samples, &vals, n_unique, span, &mut best, &mut best_err);
+    refine_alpha_s(&samples, n_unique, span, &mut best, &mut best_err);
     (best, best_err, lo, hi, span, n_unique)
 }
 
@@ -899,7 +923,6 @@ pub(super) fn unique_values_s_capped(vals: &[i32; 16], cap: usize) -> (usize, [i
 
 pub(super) fn refine_alpha_s(
     samples: &[u8; 16],
-    vals: &[i32; 16],
     n_unique: usize,
     span: i32,
     best: &mut [u8; 8],
@@ -915,7 +938,7 @@ pub(super) fn refine_alpha_s(
         // Iterate LS -> index refit while the UNORM-scored SSE keeps falling
         // (same shape as the BC1 refine loop; each pass is ~2 pack evals).
         for _ in 0..4 {
-            let Some((r0, r1)) = ls_alpha_endpoints_s(vals, best) else {
+            let Some((r0, r1)) = ls_alpha_endpoints::<true>(samples, best) else {
                 break;
             };
             let prev = *best_err;
@@ -1020,16 +1043,13 @@ pub(super) fn pack_alpha_indices_s_err(
     Some((out, err))
 }
 
+/// The signed twin of [`ls_alpha_endpoints_u_scalar`], on the snorm values.
+#[cold]
+#[inline(never)]
 // Hot kernel: the indexed loop is the instruction-count-tuned form; not
 // restructured for a style lint.
 #[allow(clippy::needless_range_loop)]
-pub(super) fn ls_alpha_endpoints_s(vals: &[i32; 16], block: &[u8; 8]) -> Option<(i32, i32)> {
-    let a0 = block[0] as i8 as i32;
-    let a1 = block[1] as i8 as i32;
-    if a0 <= a1 {
-        return None;
-    }
-    let bits = alpha_index_bits(block);
+pub(super) fn ls_alpha_endpoints_s_scalar(samples: &[u8; 16], bits: u64) -> Option<(i32, i32)> {
     const W: [f32; 8] = [
         0.0,
         1.0,
@@ -1048,7 +1068,7 @@ pub(super) fn ls_alpha_endpoints_s(vals: &[i32; 16], block: &[u8; 8]) -> Option<
     for i in 0..16 {
         let idx = ((bits >> (3 * i)) & 7) as usize;
         let w = W[idx];
-        let x = vals[i] as f32;
+        let x = unorm_u8_to_snorm_i32(samples[i]) as f32;
         sw += w;
         sw2 += w * w;
         sx += x;

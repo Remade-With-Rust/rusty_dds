@@ -249,6 +249,109 @@ unsafe fn alpha_pair_avx2_impl<const SIGNED: bool>(
     (block, _mm_cvtsi128_si32(t))
 }
 
+/// Least-squares endpoints for the indices of a six-interpolant block: the
+/// 48-bit index word `bits` and the samples in, rounded and clamped endpoints
+/// out. Vector twin of `ls_alpha_endpoints_u_scalar` (or, with `SIGNED`,
+/// `ls_alpha_endpoints_s_scalar`, whose samples are the snorm values).
+///
+/// # Bit-identity
+///
+/// The weights, their squares and the products `x * w` are the scalar's f32
+/// operations, formed eight at a time. The three sums that round stay
+/// sequential: one lane each, added in sample order. The sum of the samples is
+/// an integer below 2^24 and so exact in any order, as is the count, 16.
+pub(in crate::encode::blocks) fn alpha_ls_avx2<const SIGNED: bool>(
+    samples: &[u8; 16],
+    bits: u64,
+) -> Option<(i32, i32)> {
+    debug_assert!(super::has_avx2());
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above); the samples
+    // are read with one unaligned load of their sixteen bytes.
+    unsafe { alpha_ls_avx2_impl::<SIGNED>(samples, bits) }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn alpha_ls_avx2_impl<const SIGNED: bool>(
+    samples: &[u8; 16],
+    bits: u64,
+) -> Option<(i32, i32)> {
+    let px = _mm_loadu_si128(samples.as_ptr() as *const __m128i);
+    let weights = _mm256_setr_ps(
+        0.0,
+        1.0,
+        1.0 / 7.0,
+        2.0 / 7.0,
+        3.0 / 7.0,
+        4.0 / 7.0,
+        5.0 / 7.0,
+        6.0 / 7.0,
+    );
+    let shifts = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    let mut acc = _mm_setzero_ps(); // [sw, sw2, sxw, unused]
+    macro_rules! half {
+        ($bits:expr, $px:expr) => {
+            // `permutevar8x32` reads the low three bits of each lane only.
+            let idx = _mm256_srlv_epi32(_mm256_set1_epi32($bits as u32 as i32), shifts);
+            let w = _mm256_permutevar8x32_ps(weights, idx);
+            let ww = _mm256_mul_ps(w, w);
+            let mut x = _mm256_cvtepu8_epi32($px);
+            if SIGNED {
+                // `unorm_u8_to_snorm_i32` in closed form: `u - 127 - (u > 127)`.
+                let c = _mm256_set1_epi32(127);
+                x = _mm256_add_epi32(_mm256_sub_epi32(x, c), _mm256_cmpgt_epi32(x, c));
+            }
+            let xw = _mm256_mul_ps(_mm256_cvtepi32_ps(x), w);
+            // [w, w^2, xw, _] of samples 0..4 in the low halves, 4..8 above.
+            let (a, b) = (_mm256_unpacklo_ps(w, ww), _mm256_unpackhi_ps(w, ww));
+            let r0 = _mm256_shuffle_ps::<0b00_00_01_00>(a, xw);
+            let r1 = _mm256_shuffle_ps::<0b01_01_11_10>(a, xw);
+            let r2 = _mm256_shuffle_ps::<0b10_10_01_00>(b, xw);
+            let r3 = _mm256_shuffle_ps::<0b11_11_11_10>(b, xw);
+            acc = _mm_add_ps(acc, _mm256_castps256_ps128(r0));
+            acc = _mm_add_ps(acc, _mm256_castps256_ps128(r1));
+            acc = _mm_add_ps(acc, _mm256_castps256_ps128(r2));
+            acc = _mm_add_ps(acc, _mm256_castps256_ps128(r3));
+            acc = _mm_add_ps(acc, _mm256_extractf128_ps::<1>(r0));
+            acc = _mm_add_ps(acc, _mm256_extractf128_ps::<1>(r1));
+            acc = _mm_add_ps(acc, _mm256_extractf128_ps::<1>(r2));
+            acc = _mm_add_ps(acc, _mm256_extractf128_ps::<1>(r3));
+        };
+    }
+    half!(bits, px);
+    half!(bits >> 24, _mm_srli_si128::<8>(px));
+
+    let zero = _mm_setzero_si128();
+    // Signed: `u - (u > 127)` here, and the common 127 off the total.
+    let (v, bias) = if SIGNED {
+        (_mm_add_epi8(px, _mm_cmpgt_epi8(zero, px)), 16 * 127)
+    } else {
+        (px, 0)
+    };
+    let sad = _mm_sad_epu8(v, zero);
+    let sum = _mm_cvtsi128_si32(sad) + _mm_extract_epi16::<4>(sad) - bias;
+    let sx = sum as f32;
+    let sw = _mm_cvtss_f32(acc);
+    let sw2 = _mm_cvtss_f32(_mm_movehdup_ps(acc));
+    let sxw = _mm_cvtss_f32(_mm_movehl_ps(acc, acc));
+    let det = 16.0 * sw2 - sw * sw;
+    if det.abs() < 1e-3 {
+        return None;
+    }
+    let e0 = (sx * sw2 - sxw * sw) / det;
+    let e1 = (16.0 * sxw - sw * sx) / det;
+    Some(if SIGNED {
+        (
+            super::super::round_clamp_snorm(e0),
+            super::super::round_clamp_snorm(e1),
+        )
+    } else {
+        (
+            super::super::round_clamp_u8(e0) as i32,
+            super::super::round_clamp_u8(e1) as i32,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::*;
@@ -387,5 +490,38 @@ mod tests {
                 .collect();
             check::<true>(&px, &list, limit);
         }
+    }
+
+    #[test]
+    fn alpha_ls_matches_scalar() {
+        if !simd::has_avx2() {
+            return;
+        }
+        let mut next = rng(0x1ea5_750a_11ed_0005);
+        let mut none = 0;
+        for case in 0..150_000u32 {
+            let px = samples(&mut next, case);
+            let r = next();
+            // One index everywhere, one exception, a fit's own indices, noise.
+            let flat = (r & 7) * 0o1111_1111_1111_1111;
+            let bits = match case % 4 {
+                0 => flat,
+                1 => flat ^ 1 << ((r >> 8) % 48),
+                2 => {
+                    let (lo, hi) = sample_minmax(&px);
+                    let b = scalar::<false>(&px, [hi as i16, lo as i16]).0;
+                    u64::from_le_bytes(b) >> 16
+                }
+                _ => r >> 16,
+            };
+            let got = super::alpha_ls_avx2::<false>(&px, bits);
+            none += got.is_none() as u32;
+            let want = ls_alpha_endpoints_u_scalar(&px, bits);
+            assert_eq!(got, want, "{px:?} {bits:#x}");
+            let got = super::alpha_ls_avx2::<true>(&px, bits);
+            let want = ls_alpha_endpoints_s_scalar(&px, bits);
+            assert_eq!(got, want, "signed {px:?} {bits:#x}");
+        }
+        assert!(none > 1_000);
     }
 }
