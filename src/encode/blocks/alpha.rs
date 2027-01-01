@@ -49,7 +49,7 @@ pub(super) fn encode_alpha_block_fast_u(samples: [u8; 16]) -> [u8; 8] {
     if lo == hi {
         return constant_alpha_block(hi);
     }
-    pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &samples).0
+    fit_extremes::<false>(&samples, lo as i32, hi as i32).0
 }
 
 /// The block of a constant channel: both endpoints `v`, every index 0.
@@ -100,12 +100,10 @@ pub(super) fn encode_alpha_block_flat(samples: [u8; 16], signed: bool) -> [u8; 8
         if lo == hi {
             return constant_alpha_block(hi as i8 as u8);
         }
-        let (mut best, mut best_err) =
-            pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &samples);
-        if best_err != 0 {
-            consider_alpha_s(lo, hi, &samples, &mut best, &mut best_err);
+        if hi - lo <= 7 {
+            return fit_extremes::<true>(&samples, lo, hi).0;
         }
-        best
+        seed_alpha::<true>(&samples, lo, hi, false).0
     } else {
         encode_alpha_block_fast_u(samples)
     }
@@ -117,38 +115,30 @@ pub(super) fn encode_alpha_block_unsigned(samples: [u8; 16]) -> [u8; 8] {
         return constant_alpha_block(hi);
     }
 
-    let (mut best, mut best_err) = pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &samples);
-    // Every later step only replaces `best` on a strictly smaller error.
-    if best_err == 0 {
-        return best;
-    }
-    consider_alpha_u(lo, hi, &samples, &mut best, &mut best_err);
-    let span = hi as i32 - lo as i32;
-
     let fast = quality_is_fast();
+    let span = hi as i32 - lo as i32;
+    // Up to seven steps apart, the six interpolants hit every value between the
+    // extremes, so the seed is exact and nothing can beat it.
+    if span <= 7 {
+        return fit_extremes::<false>(&samples, lo as i32, hi as i32).0;
+    }
     // Fast reads neither the count nor the values.
     let (n_unique, uniq) = if fast {
         (0, [0u8; 16])
     } else {
         unique_values_u_capped(&samples, 5)
     };
+    let (wlo, whi) = (lo as i32, hi as i32);
+    let (mut best, mut best_err) = seed_alpha::<false>(&samples, wlo, whi, n_unique > 5);
+    // Every later step only replaces `best` on a strictly smaller error.
+    if best_err == 0 {
+        return best;
+    }
     // Unique-pairs: skip in Fast; skip when dual already near-perfect; full exhaust only ≤4 uniques
     // (5-uniques only when residual still high after dual).
-    if !fast && n_unique <= 5 {
-        if best_err > 4 && (n_unique <= 4 || best_err > 16) {
-            consider_unique_pairs_u(
-                &samples,
-                &uniq[..n_unique],
-                (lo, hi),
-                &mut best,
-                &mut best_err,
-            );
-        }
-    } else if !fast && n_unique > 5 && span > 4 {
-        let a_hi = (hi as i32 - 1) as u8;
-        let a_lo = (lo as i32 + 1) as u8;
-        consider_alpha_u(a_hi, a_lo, &samples, &mut best, &mut best_err);
-        consider_alpha_u(a_lo, a_hi, &samples, &mut best, &mut best_err);
+    if !fast && n_unique <= 5 && best_err > 4 && (n_unique <= 4 || best_err > 16) {
+        let uniq = &uniq[..n_unique];
+        consider_unique_pairs::<false, _>(&samples, uniq, (wlo, whi), &mut best, &mut best_err);
     }
     refine_alpha_u(&samples, n_unique, span, &mut best, &mut best_err);
     // Unsigned twin of the signed windowed sweep (same gate + prune).
@@ -217,26 +207,106 @@ pub(super) fn unique_values_u_capped(samples: &[u8; 16], cap: usize) -> (usize, 
     (n, uniq)
 }
 
-pub(super) fn consider_unique_pairs_u(
-    samples: &[u8; 16],
-    uniq: &[u8],
-    (lo, hi): (u8, u8),
-    best: &mut [u8; 8],
-    best_err: &mut i32,
-) {
-    let is_end = |v| v == lo || v == hi;
-    for i in 0..uniq.len() {
-        for j in 0..uniq.len() {
-            // The extremes were scored as the two seeds, in both orders.
-            if i == j || (is_end(uniq[i]) && is_end(uniq[j])) {
-                continue;
-            }
-            consider_alpha_u(uniq[i], uniq[j], samples, best, best_err);
-            if *best_err == 0 {
-                return;
+/// Up to `N` endpoint pairs to try in order, in the block's own domain.
+struct Cands<const N: usize> {
+    pairs: [[i16; 2]; N],
+    n: usize,
+}
+
+impl<const N: usize> Cands<N> {
+    fn new() -> Self {
+        Self {
+            pairs: [[0; 2]; N],
+            n: 0,
+        }
+    }
+
+    /// Equal endpoints are never a candidate.
+    #[inline]
+    fn push(&mut self, a0: i32, a1: i32) {
+        if a0 != a1 {
+            if let Some(slot) = self.pairs.get_mut(self.n) {
+                *slot = [a0 as i16, a1 as i16];
+                self.n += 1;
             }
         }
     }
+
+    /// Score the list and keep the winner under strict `<`.
+    fn search<const SIGNED: bool>(
+        &self,
+        samples: &[u8; 16],
+        best: &mut [u8; 8],
+        best_err: &mut i32,
+    ) {
+        let list = &self.pairs[..self.n.min(N)];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        if simd::has_avx2() {
+            simd::alpha::alpha_search_avx2::<SIGNED>(samples, list, best, best_err);
+            return;
+        }
+        for &[a0, a1] in list {
+            if SIGNED {
+                consider_alpha_s(a0 as i32, a1 as i32, samples, best, best_err);
+            } else {
+                consider_alpha_u(a0 as u8, a1 as u8, samples, best, best_err);
+            }
+        }
+    }
+}
+
+/// The extremes as endpoints, six interpolants between them.
+fn fit_extremes<const SIGNED: bool>(samples: &[u8; 16], lo: i32, hi: i32) -> ([u8; 8], i32) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        return simd::alpha::alpha_pair_avx2::<SIGNED>(samples, [hi as i16, lo as i16]);
+    }
+    if SIGNED {
+        pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), samples)
+    } else {
+        let (hi, lo) = (hi as u8, lo as u8);
+        pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), samples)
+    }
+}
+
+/// Both orders of the extremes, then, when `inner`, both orders one step in.
+fn seed_alpha<const SIGNED: bool>(
+    samples: &[u8; 16],
+    lo: i32,
+    hi: i32,
+    inner: bool,
+) -> ([u8; 8], i32) {
+    let mut c = Cands::<4>::new();
+    c.push(hi, lo);
+    c.push(lo, hi);
+    if inner {
+        c.push(hi - 1, lo + 1);
+        c.push(lo + 1, hi - 1);
+    }
+    let (mut best, mut best_err) = ([0u8; 8], i32::MAX);
+    c.search::<SIGNED>(samples, &mut best, &mut best_err);
+    (best, best_err)
+}
+
+fn consider_unique_pairs<const SIGNED: bool, T: Copy + Into<i32>>(
+    samples: &[u8; 16],
+    uniq: &[T],
+    (lo, hi): (i32, i32),
+    best: &mut [u8; 8],
+    best_err: &mut i32,
+) {
+    let mut c = Cands::<24>::new();
+    let is_end = |v| v == lo || v == hi;
+    for &x in uniq {
+        for &y in uniq {
+            let (x, y): (i32, i32) = (x.into(), y.into());
+            // The extremes were scored as the two seeds, in both orders.
+            if !(is_end(x) && is_end(y)) {
+                c.push(x, y);
+            }
+        }
+    }
+    c.search::<SIGNED>(samples, best, best_err);
 }
 
 /// LS, then content-adaptive local refine.
@@ -263,8 +333,10 @@ pub(super) fn refine_alpha_u(
                 break;
             };
             let prev = *best_err;
-            consider_alpha_u(r0, r1, samples, best, best_err);
-            consider_alpha_u(r1, r0, samples, best, best_err);
+            let mut c = Cands::<2>::new();
+            c.push(r0 as i32, r1 as i32);
+            c.push(r1 as i32, r0 as i32);
+            c.search::<false>(samples, best, best_err);
             if *best_err == 0 {
                 return;
             }
@@ -296,7 +368,7 @@ pub(super) fn refine_alpha_u(
 
     let axis = n_unique > 5;
     let null_err = *best_err;
-    refine_alpha_neighborhood_u(samples, best, best_err, d, axis);
+    refine_alpha_neighborhood::<false>(samples, best, best_err, d, axis);
     if harvesting {
         crate::encode::harvest::record(false, n_unique, span, null_err, *best_err, axis);
     }
@@ -318,60 +390,58 @@ pub(super) fn skip_neighborhood(null_err: i32, score: i32, _n_unique: usize) -> 
     null_err <= 4 || score <= 10
 }
 
-pub(super) fn refine_alpha_neighborhood_u(
+/// Offsets of up to `d` around the winner: one endpoint at a time without
+/// changing the palette mode, or both together.
+///
+/// An offset that leaves the domain is skipped. Clamped, it would repeat the
+/// boundary value, which is either the incumbent or next to it in the list.
+fn refine_alpha_neighborhood<const SIGNED: bool>(
     samples: &[u8; 16],
     best: &mut [u8; 8],
     best_err: &mut i32,
     d: i32,
     axis_aligned: bool,
 ) {
-    let b0 = best[0];
-    let b1 = best[1];
+    let end = |b: u8| {
+        if SIGNED {
+            b as i8 as i32
+        } else {
+            b as i32
+        }
+    };
+    let domain = if SIGNED { -127..=127 } else { 0..=255 };
+    let (b0, b1) = (end(best[0]), end(best[1]));
     if axis_aligned {
+        let mut c = Cands::<4>::new();
         let six = b0 > b1;
-        for d0 in -d..=d {
-            if d0 == 0 {
-                continue;
-            }
-            let a0 = (b0 as i32 + d0).clamp(0, 255) as u8;
-            if (a0 > b1) != six {
-                continue;
-            }
-            consider_alpha_u(a0, b1, samples, best, best_err);
-            if *best_err == 0 {
-                return;
+        for a0 in b0 - d..=b0 + d {
+            if a0 != b0 && domain.contains(&a0) && (a0 > b1) == six {
+                c.push(a0, b1);
             }
         }
-        let b0 = best[0];
-        let b1 = best[1];
+        c.search::<SIGNED>(samples, best, best_err);
+        if *best_err == 0 {
+            return;
+        }
+        let (b0, b1) = (end(best[0]), end(best[1]));
         let six = b0 > b1;
-        for d1 in -d..=d {
-            if d1 == 0 {
-                continue;
-            }
-            let a1 = (b1 as i32 + d1).clamp(0, 255) as u8;
-            if (b0 > a1) != six {
-                continue;
-            }
-            consider_alpha_u(b0, a1, samples, best, best_err);
-            if *best_err == 0 {
-                return;
+        c.n = 0;
+        for a1 in b1 - d..=b1 + d {
+            if a1 != b1 && domain.contains(&a1) && (b0 > a1) == six {
+                c.push(b0, a1);
             }
         }
+        c.search::<SIGNED>(samples, best, best_err);
     } else {
-        for d0 in -d..=d {
-            for d1 in -d..=d {
-                if d0 == 0 && d1 == 0 {
-                    continue;
-                }
-                let a0 = (b0 as i32 + d0).clamp(0, 255) as u8;
-                let a1 = (b1 as i32 + d1).clamp(0, 255) as u8;
-                consider_alpha_u(a0, a1, samples, best, best_err);
-                if *best_err == 0 {
-                    return;
+        let mut c = Cands::<24>::new();
+        for a0 in b0 - d..=b0 + d {
+            for a1 in b1 - d..=b1 + d {
+                if (a0, a1) != (b0, b1) && domain.contains(&a0) && domain.contains(&a1) {
+                    c.push(a0, a1);
                 }
             }
         }
+        c.search::<SIGNED>(samples, best, best_err);
     }
 }
 
@@ -741,37 +811,30 @@ pub(super) fn encode_alpha_block_signed_presweep(
         return (constant_alpha_block(hi as i8 as u8), err, lo, hi, 0, 1);
     }
 
-    let (mut best, mut best_err) =
-        pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &samples);
-    // Every later step only replaces `best` on a strictly smaller error. The
-    // unique count is read by the harvest alone, which skips these blocks.
-    if best_err == 0 {
-        return (best, 0, lo, hi, hi - lo, 0);
+    let fast = quality_is_fast();
+    let span = hi - lo;
+    // As in the unsigned path: every snorm value between the extremes is an
+    // entry. Only a sample of 127 keeps an error, of one, and no pair can lower
+    // it because no snorm value decodes to 127.
+    if span <= 7 {
+        let (block, err) = fit_extremes::<true>(&samples, lo, hi);
+        return (block, err, lo, hi, span, 0);
     }
     let vals = samples.map(unorm_u8_to_snorm_i32);
-    consider_alpha_s(lo, hi, &samples, &mut best, &mut best_err);
-    let span = hi - lo;
-
-    let fast = quality_is_fast();
     // Fast reads neither the count nor the values.
     let (n_unique, uniq) = if fast {
         (0, [0i32; 16])
     } else {
         unique_values_s_capped(&vals, 5)
     };
-    if !fast && n_unique <= 5 {
-        if best_err > 4 && (n_unique <= 4 || best_err > 16) {
-            consider_unique_pairs_s(
-                &samples,
-                &uniq[..n_unique],
-                (lo, hi),
-                &mut best,
-                &mut best_err,
-            );
-        }
-    } else if !fast && n_unique > 5 && span > 4 {
-        consider_alpha_s(hi - 1, lo + 1, &samples, &mut best, &mut best_err);
-        consider_alpha_s(lo + 1, hi - 1, &samples, &mut best, &mut best_err);
+    let (mut best, mut best_err) = seed_alpha::<true>(&samples, lo, hi, n_unique > 5 && span > 4);
+    // Every later step only replaces `best` on a strictly smaller error.
+    if best_err == 0 {
+        return (best, 0, lo, hi, span, n_unique);
+    }
+    if !fast && n_unique <= 5 && best_err > 4 && (n_unique <= 4 || best_err > 16) {
+        let uniq = &uniq[..n_unique];
+        consider_unique_pairs::<true, _>(&samples, uniq, (lo, hi), &mut best, &mut best_err);
     }
     refine_alpha_s(&samples, &vals, n_unique, span, &mut best, &mut best_err);
     (best, best_err, lo, hi, span, n_unique)
@@ -834,28 +897,6 @@ pub(super) fn unique_values_s_capped(vals: &[i32; 16], cap: usize) -> (usize, [i
     (n, uniq)
 }
 
-pub(super) fn consider_unique_pairs_s(
-    samples: &[u8; 16],
-    uniq: &[i32],
-    (lo, hi): (i32, i32),
-    best: &mut [u8; 8],
-    best_err: &mut i32,
-) {
-    let is_end = |v| v == lo || v == hi;
-    for i in 0..uniq.len() {
-        for j in 0..uniq.len() {
-            // The extremes were scored as the two seeds, in both orders.
-            if i == j || (is_end(uniq[i]) && is_end(uniq[j])) {
-                continue;
-            }
-            consider_alpha_s(uniq[i], uniq[j], samples, best, best_err);
-            if *best_err == 0 {
-                return;
-            }
-        }
-    }
-}
-
 pub(super) fn refine_alpha_s(
     samples: &[u8; 16],
     vals: &[i32; 16],
@@ -878,8 +919,10 @@ pub(super) fn refine_alpha_s(
                 break;
             };
             let prev = *best_err;
-            consider_alpha_s(r0, r1, samples, best, best_err);
-            consider_alpha_s(r1, r0, samples, best, best_err);
+            let mut c = Cands::<2>::new();
+            c.push(r0, r1);
+            c.push(r1, r0);
+            c.search::<true>(samples, best, best_err);
             if *best_err == 0 {
                 return;
             }
@@ -910,70 +953,9 @@ pub(super) fn refine_alpha_s(
 
     let axis = n_unique > 5;
     let null_err = *best_err;
-    refine_alpha_neighborhood_s(samples, best, best_err, d, axis);
+    refine_alpha_neighborhood::<true>(samples, best, best_err, d, axis);
     if harvesting {
         crate::encode::harvest::record(true, n_unique, span, null_err, *best_err, axis);
-    }
-}
-
-pub(super) fn refine_alpha_neighborhood_s(
-    samples: &[u8; 16],
-    best: &mut [u8; 8],
-    best_err: &mut i32,
-    d: i32,
-    axis_aligned: bool,
-) {
-    let b0 = best[0] as i8 as i32;
-    let b1 = best[1] as i8 as i32;
-    if axis_aligned {
-        let six = b0 > b1;
-        for d0 in -d..=d {
-            if d0 == 0 {
-                continue;
-            }
-            let a0 = (b0 + d0).clamp(-127, 127);
-            if (a0 > b1) != six {
-                continue;
-            }
-            consider_alpha_s(a0, b1, samples, best, best_err);
-            if *best_err == 0 {
-                return;
-            }
-        }
-        let b0 = best[0] as i8 as i32;
-        let b1 = best[1] as i8 as i32;
-        let six = b0 > b1;
-        for d1 in -d..=d {
-            if d1 == 0 {
-                continue;
-            }
-            let a1 = (b1 + d1).clamp(-127, 127);
-            if (b0 > a1) != six {
-                continue;
-            }
-            consider_alpha_s(b0, a1, samples, best, best_err);
-            if *best_err == 0 {
-                return;
-            }
-        }
-    } else {
-        for d0 in -d..=d {
-            for d1 in -d..=d {
-                if d0 == 0 && d1 == 0 {
-                    continue;
-                }
-                consider_alpha_s(
-                    (b0 + d0).clamp(-127, 127),
-                    (b1 + d1).clamp(-127, 127),
-                    samples,
-                    best,
-                    best_err,
-                );
-                if *best_err == 0 {
-                    return;
-                }
-            }
-        }
     }
 }
 
@@ -1385,6 +1367,55 @@ mod tests {
             if lo != hi {
                 assert_eq!(err, alpha_sse_s(&px, &block));
             }
+        }
+    }
+
+    /// Up to seven snorm steps apart, the extremes' palette leaves each sample
+    /// the smallest error any snorm value can.
+    #[test]
+    fn narrow_signed_fit_is_optimal() {
+        let floor = |u: u8| SNORM_TO_UNORM.iter().map(|&v| v.abs_diff(u)).min();
+        for lo in -127..127i32 {
+            for hi in lo + 1..=(lo + 7).min(127) {
+                let pal = alpha_palette6_s(hi, lo).map(snorm_i32_to_unorm_u8);
+                for u in 0..=255u8 {
+                    if (lo..=hi).contains(&unorm_u8_to_snorm_i32(u)) {
+                        let got = pal.iter().map(|&v| v.abs_diff(u)).min();
+                        assert_eq!(got, floor(u), "{lo} {hi} {u}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The early exits return what the full list of steps would.
+    #[test]
+    fn narrow_signed_blocks_match_the_search() {
+        let mut state = 0x7a11_0f5e_ed12_7128u64;
+        for case in 0..40_000u32 {
+            let base = if case % 2 == 0 {
+                121
+            } else {
+                (case >> 1) as u8
+            };
+            let px: [u8; 16] = std::array::from_fn(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                base.saturating_add(state as u8 % 9)
+            });
+            let (lo, hi) = snorm_minmax(&px);
+            if lo == hi || hi - lo > 7 {
+                continue;
+            }
+            let (mut want, mut err) = pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &px);
+            assert_eq!(encode_alpha_block_flat(px, true), want);
+            let got = encode_alpha_block_signed_presweep(px);
+            assert_eq!((got.0, got.1), (want, err));
+            let fit = want;
+            consider_alpha_s(lo, hi, &px, &mut want, &mut err);
+            signed_window_sweep(&px, &mut want, &mut err);
+            assert_eq!(want, fit, "{px:?}");
         }
     }
 

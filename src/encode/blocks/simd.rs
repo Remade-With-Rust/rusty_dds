@@ -15,6 +15,8 @@
 pub(super) mod m1;
 
 #[cfg(target_arch = "x86_64")]
+pub(super) mod alpha;
+#[cfg(target_arch = "x86_64")]
 pub(super) mod lattice;
 
 #[cfg(target_arch = "x86_64")]
