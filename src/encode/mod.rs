@@ -47,9 +47,9 @@ pub enum Rdo {
     /// Lagrangian strength. Higher trades more distortion for a smaller
     /// compressed payload; `0.0` behaves exactly like [`Rdo::Off`].
     ///
-    /// Measured on the 102-case corpus (payloads deflated at level 8):
-    /// BC1 `25` = -7.1% at +0.17 dB, BC1 `50` = -10.4% at +0.11 dB,
-    /// BC7 `4` = -2.3% at +0.03 dB, BC7 `10` = -3.9% at +0.02 dB.
+    /// Measured on 30 textures (payloads deflated at level 8):
+    /// BC1 `25` = -6.8% at +0.18 dB, BC1 `50` = -10.0% at +0.11 dB,
+    /// BC7 `4` = -2.2% at +0.03 dB, BC7 `10` = -3.8% at +0.02 dB.
     Lambda(f32),
 }
 

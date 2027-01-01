@@ -94,6 +94,11 @@ extern crate bitflags;
 // `no_std` crate later.
 extern crate alloc;
 
+/// Compiles the examples in the README.
+#[cfg(all(doctest, feature = "decode", feature = "encode", feature = "astc"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod c_enum;
 
 mod error;

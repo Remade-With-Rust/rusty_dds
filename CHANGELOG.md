@@ -30,6 +30,10 @@ Most programs only change the version number. Everything that can break one is i
 - RDO on BC7 without the `decode` feature was ignored; now it is an error.
 - `ImageRgba8::pixel` on images past 2^30 pixels, and `Header::new_*` for sizes a header cannot hold.
 
+### Performance
+
+- Encoding BC1 to BC7 on all cores is 1.16 to 1.31x as fast as 0.11.7, and 1.11x with RDO.
+
 ### Added
 
 - Feature `ktx2-zlib`: opens zlib-compressed KTX2 files with `rusty_zlib`.
