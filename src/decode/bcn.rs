@@ -100,7 +100,10 @@ pub fn decode_bc1_into(data: &[u8], width: u32, height: u32, out: &mut [u8]) -> 
                 // that land inside `out`.
                 unsafe { crate::decode::simd::bc1_blocks_ssse3(d, grid_x, run_x, run_y, o, ow) }
             },
-            |block, dst, pitch| bc1_color_block(block, dst, pitch, false),
+            |block, scratch| {
+                // SAFETY: as above, for the one-block surface `scratch` is.
+                unsafe { crate::decode::simd::bc1_blocks_ssse3(block, 1, 1, 1, scratch, 4) }
+            },
         );
     }
     decode_rgba_blocks_into(data, width, height, 8, out, |block, dst, pitch| {
@@ -128,7 +131,10 @@ pub fn decode_bc2_into(data: &[u8], width: u32, height: u32, out: &mut [u8]) -> 
                 // SAFETY: as `decode_bc1_into`.
                 unsafe { crate::decode::simd::bc2_blocks_ssse3(d, grid_x, run_x, run_y, o, ow) }
             },
-            bc2_block_rgba,
+            |block, scratch| {
+                // SAFETY: as `decode_bc1_into`.
+                unsafe { crate::decode::simd::bc2_blocks_ssse3(block, 1, 1, 1, scratch, 4) }
+            },
         );
     }
     decode_rgba_blocks_into(data, width, height, 16, out, |block, dst, pitch| {
@@ -156,7 +162,10 @@ pub fn decode_bc3_into(data: &[u8], width: u32, height: u32, out: &mut [u8]) -> 
                 // SAFETY: as `decode_bc1_into`.
                 unsafe { crate::decode::simd::bc3_blocks_ssse3(d, grid_x, run_x, run_y, o, ow) }
             },
-            bc3_block_rgba,
+            |block, scratch| {
+                // SAFETY: as `decode_bc1_into`.
+                unsafe { crate::decode::simd::bc3_blocks_ssse3(block, 1, 1, 1, scratch, 4) }
+            },
         );
     }
     decode_rgba_blocks_into(data, width, height, 16, out, |block, dst, pitch| {
@@ -195,7 +204,7 @@ pub fn decode_bc4_into(
                     crate::decode::simd::bc4_blocks_ssse3(d, grid_x, run_x, run_y, o, ow, is_signed)
                 }
             },
-            |block, dst, pitch| bc4_block_rgba(block, dst, pitch, is_signed),
+            |block, scratch| bc4_block_rgba(block, scratch, 16, is_signed),
         );
     }
     let (blocks_x, blocks_y, expected) = block_grid(width, height, 8)?;
@@ -257,7 +266,7 @@ pub fn decode_bc5_into(
                     crate::decode::simd::bc5_blocks_ssse3(d, grid_x, run_x, run_y, o, ow, is_signed)
                 }
             },
-            |block, dst, pitch| bc5_block_rgba(block, dst, pitch, is_signed),
+            |block, scratch| bc5_block_rgba(block, scratch, 16, is_signed),
         );
     }
     let (blocks_x, blocks_y, expected) = block_grid(width, height, 16)?;
@@ -945,8 +954,9 @@ mod bc23_tests {
 /// `kernel` receives `(data, grid_x, run_x, run_y, out, out_w)`: `grid_x` is
 /// the block-grid stride in `data`, which the peel does NOT change, while
 /// `run_x`/`run_y` bound the sub-rectangle it may write. `decode_block`
-/// decodes one block into a 64-byte scratch at pitch 16 for the peeled
-/// edges, exactly as the scalar path does.
+/// decodes one whole block into a 64-byte scratch at pitch 16 for the peeled
+/// edges. That scratch is itself a 4x4 surface, so the BC1-BC3 callers pass
+/// their kernel again with a one-block run.
 fn decode_surface_peeled(
     data: &[u8],
     width: u32,
@@ -954,7 +964,7 @@ fn decode_surface_peeled(
     block_bytes: usize,
     out: &mut [u8],
     kernel: impl FnOnce(&[u8], usize, usize, usize, &mut [u8], usize),
-    decode_block: impl Fn(&[u8], &mut [u8], usize),
+    decode_block: impl Fn(&[u8], &mut [u8; 64]),
 ) -> Result<(), Error> {
     let (blocks_x, blocks_y, expected) = block_grid(width, height, block_bytes)?;
     if data.len() < expected {
@@ -982,7 +992,7 @@ fn decode_surface_peeled(
     let mut scratch = [0u8; 64];
     let edge = |bx: usize, by: usize, out: &mut [u8], scratch: &mut [u8; 64]| {
         let bi = (by * blocks_x + bx) * block_bytes;
-        decode_block(&data[bi..bi + block_bytes], scratch, 16);
+        decode_block(&data[bi..bi + block_bytes], scratch);
         blit_rgba4(scratch, out, out_w, out_h, bx * 4, by * 4);
     };
     // The partial right column, above the bottom row.
