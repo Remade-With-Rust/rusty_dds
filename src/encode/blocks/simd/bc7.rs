@@ -138,6 +138,36 @@ pub(in crate::encode::blocks) fn ls_mode6_avx2(
     Some((e0.to_le_bytes(), e1.to_le_bytes()))
 }
 
+/// Least-squares endpoints of a mode-4/5 colour index table (two bits per
+/// pixel); `None` when the normal equations are singular. Twin of
+/// `ls_endpoints_mode5_scalar`.
+#[allow(clippy::type_complexity)]
+pub(in crate::encode::blocks) fn ls_color_avx2(
+    pixels: &[[u8; 4]; 16],
+    table: u32,
+) -> Option<([u8; 3], [u8; 3])> {
+    debug_assert!(has_avx2());
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above).
+    let (e0, e1) = unsafe { ls_color_impl(pixels, table)? };
+    let ([r0, g0, b0, _], [r1, g1, b1, _]) = (e0.to_le_bytes(), e1.to_le_bytes());
+    Some(([r0, g0, b0], [r1, g1, b1]))
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn ls_color_impl(pixels: &[[u8; 4]; 16], table: u32) -> Option<(u32, u32)> {
+    // Spread the table to one nibble (two indices) per byte, then look up the
+    // `W2` weight of each half of the nibble.
+    let t = _mm_cvtsi32_si128(table as i32);
+    let n = _mm_and_si128(
+        _mm_unpacklo_epi8(t, _mm_srli_epi32::<4>(t)),
+        _mm_set1_epi8(15),
+    );
+    let low = _mm_setr_epi8(0, 21, 43, 64, 0, 21, 43, 64, 0, 21, 43, 64, 0, 21, 43, 64);
+    let high = _mm_setr_epi8(0, 0, 0, 0, 21, 21, 21, 21, 43, 43, 43, 43, 64, 64, 64, 64);
+    let w = _mm_unpacklo_epi8(_mm_shuffle_epi8(low, n), _mm_shuffle_epi8(high, n));
+    ls_solve_weights(pixels, w)
+}
+
 /// Solve for the two endpoints, given each pixel's weight `w` in 64ths.
 ///
 /// # Why integer sums give the scalar's bits
@@ -289,6 +319,24 @@ mod tests {
             3 => (i as u64 * n / 16) as u8,
             _ => r.below(n) as u8,
         })
+    }
+
+    #[test]
+    fn ls_color_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut r = Rng(0x7E57_AB1E_0246_8ACE);
+        for case in 0..CASES {
+            let px = block(&mut r, case);
+            let idx = index_set(&mut r, 4);
+            let table = (0..16).fold(0u32, |t, i| t | (idx[i] as u32) << (2 * i));
+            assert_eq!(
+                ls_color_avx2(&px, table),
+                scalar::ls_endpoints_mode5_scalar(&px, table),
+                "case {case} {px:?} {table:08x}"
+            );
+        }
     }
 
     #[test]
