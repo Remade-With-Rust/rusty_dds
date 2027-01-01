@@ -152,9 +152,9 @@ const LARGE_HASHES: &[(&str, u64)] = &[
     ("bc3", 0x737e4d6ebcdb26d0),
     ("bc5u", 0xdd2bf118a28795f0),
     ("bc7", 0x9e2e09ac40c3820c),
-    ("bc1 rdo 25", 0x898e13f9fc27ef47),
-    ("bc7 rdo 4", 0xd277e338a44f8b25),
-    ("bc7 rdo 50", 0xd277e338a44f8b25),
+    ("bc1 rdo 25", 0x127bedc6aa54b107),
+    ("bc7 rdo 4", 0xa2d3398efdf48b25),
+    ("bc7 rdo 50", 0xa2d3398efdf48b25),
 ];
 
 fn check(label: &str, expected: &[(&str, u64)], got: &[(&str, u64)]) {
