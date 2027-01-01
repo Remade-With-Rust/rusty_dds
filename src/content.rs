@@ -11,10 +11,13 @@ use crate::DdsBase;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ImageRgba8 {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Always ≥ 1. `1` for 2D / cubemap faces / array layers.
     pub depth: u32,
+    /// `width * height * depth * 4` bytes: R, G, B, A.
     pub pixels: Vec<u8>,
 }
 
@@ -25,10 +28,13 @@ pub struct ImageRgba8 {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ImageRgbaF32 {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Always ≥ 1. `1` for 2D / cubemap faces / array layers.
     pub depth: u32,
+    /// `width * height * depth * 4` floats: R, G, B, A.
     pub pixels: Vec<f32>,
 }
 
@@ -44,6 +50,7 @@ pub enum HdrDecodeContent {
 }
 
 impl HdrDecodeContent {
+    /// Short lower-case name, such as `bc6h_uf16`.
     pub fn name(self) -> &'static str {
         match self {
             HdrDecodeContent::Bc6hUf16 => "bc6h_uf16",
@@ -81,10 +88,12 @@ impl ImageRgba8 {
         }
     }
 
+    /// R, G, B, A at `(x, y)` in the first slice; `None` outside the image.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         self.pixel3(x, y, 0)
     }
 
+    /// R, G, B, A at `(x, y, z)`; `None` outside the image.
     pub fn pixel3(&self, x: u32, y: u32, z: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height || z >= self.depth {
             return None;
@@ -99,19 +108,30 @@ impl ImageRgba8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecodeContent {
+    /// BC1 (DXT1): RGB with optional 1-bit alpha, 4 bits per pixel.
     Bc1,
+    /// BC2 (DXT3): RGB with 4-bit alpha, 8 bits per pixel.
     Bc2,
+    /// BC3 (DXT5): RGB with smooth alpha, 8 bits per pixel.
     Bc3,
+    /// BC4, one unsigned channel, 4 bits per pixel.
     Bc4UNorm,
+    /// BC4, one signed channel, 4 bits per pixel.
     Bc4SNorm,
+    /// BC5 (ATI2), two unsigned channels, 8 bits per pixel.
     Bc5UNorm,
+    /// BC5, two signed channels, 8 bits per pixel.
     Bc5SNorm,
+    /// BC7: high-quality RGB or RGBA, 8 bits per pixel.
     Bc7,
+    /// Uncompressed bytes R, G, B, A.
     Rgba8,
+    /// Uncompressed bytes B, G, R, A.
     Bgra8,
 }
 
 impl DecodeContent {
+    /// Every variant.
     pub const ALL_LDR: &'static [DecodeContent] = &[
         DecodeContent::Bc1,
         DecodeContent::Bc2,
@@ -125,6 +145,7 @@ impl DecodeContent {
         DecodeContent::Bgra8,
     ];
 
+    /// Short lower-case name, such as `bc7`. [`Self::from_name`] is the inverse.
     pub fn name(self) -> &'static str {
         match self {
             DecodeContent::Bc1 => "bc1",
@@ -148,6 +169,7 @@ impl DecodeContent {
             .find(|c| c.name().eq_ignore_ascii_case(s))
     }
 
+    /// Bytes of one 4x4 block: 8 or 16. `None` for the uncompressed formats.
     pub fn block_bytes(self) -> Option<usize> {
         match self {
             DecodeContent::Bc1 | DecodeContent::Bc4UNorm | DecodeContent::Bc4SNorm => Some(8),

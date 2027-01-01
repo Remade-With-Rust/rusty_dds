@@ -11,6 +11,7 @@ use crate::{DdsBase, DecodeOptions, Error, SubresourceId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AstcContent {
+    /// Block size.
     pub footprint: AstcFootprint,
     /// The format is `UNORM_SRGB`.
     pub srgb: bool,

@@ -23,46 +23,87 @@
 use super::pixel_format::{FourCC, PixelFormat, PixelFormatFlags};
 use super::DataFormat;
 
+/// `D3DFORMAT`: the Direct3D 9 formats a DDS file without a DX10 header can hold.
+///
+/// Names list channels from the highest bits to the lowest, so `A8R8G8B8` is
+/// stored as the bytes B, G, R, A.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum D3DFormat {
+    /// `D3DFMT_A8B8G8R8`
     A8B8G8R8,
+    /// `D3DFMT_G16R16`
     G16R16,
+    /// `D3DFMT_A2B10G10R10`
     A2B10G10R10,
+    /// `D3DFMT_A1R5G5B5`
     A1R5G5B5,
+    /// `D3DFMT_R5G6B5`
     R5G6B5,
+    /// `D3DFMT_A8`: alpha only
     A8,
+    /// `D3DFMT_A8R8G8B8`
     A8R8G8B8,
+    /// `D3DFMT_X8R8G8B8`
     X8R8G8B8,
+    /// `D3DFMT_X8B8G8R8`
     X8B8G8R8,
+    /// `D3DFMT_A2R10G10B10`
     A2R10G10B10,
+    /// `D3DFMT_R8G8B8`
     R8G8B8,
+    /// `D3DFMT_X1R5G5B5`
     X1R5G5B5,
+    /// `D3DFMT_A4R4G4B4`
     A4R4G4B4,
+    /// `D3DFMT_X4R4G4B4`
     X4R4G4B4,
+    /// `D3DFMT_A8R3G3B2`
     A8R3G3B2,
+    /// `D3DFMT_A8L8`: 8-bit grey and alpha
     A8L8,
+    /// `D3DFMT_L16`: 16-bit grey
     L16,
+    /// `D3DFMT_L8`: 8-bit grey
     L8,
+    /// `D3DFMT_A4L4`: 4-bit grey and alpha
     A4L4,
+    /// `D3DFMT_DXT1`: BC1
     DXT1,
+    /// `D3DFMT_DXT3`: BC2
     DXT3,
+    /// `D3DFMT_DXT5`: BC3
     DXT5,
+    /// `D3DFMT_R8G8_B8G8`
     R8G8_B8G8,
+    /// `D3DFMT_G8R8_G8B8`
     G8R8_G8B8,
+    /// `D3DFMT_A16B16G16R16`
     A16B16G16R16,
+    /// `D3DFMT_Q16W16V16U16`
     Q16W16V16U16,
+    /// `D3DFMT_R16F`
     R16F,
+    /// `D3DFMT_G16R16F`
     G16R16F,
+    /// `D3DFMT_A16B16G16R16F`
     A16B16G16R16F,
+    /// `D3DFMT_R32F`
     R32F,
+    /// `D3DFMT_G32R32F`
     G32R32F,
+    /// `D3DFMT_A32B32G32R32F`
     A32B32G32R32F,
+    /// `D3DFMT_DXT2`: BC2 with premultiplied alpha
     DXT2,
+    /// `D3DFMT_DXT4`: BC3 with premultiplied alpha
     DXT4,
+    /// `D3DFMT_UYVY`: packed 4:2:2 YUV
     UYVY,
+    /// `D3DFMT_YUY2`: packed 4:2:2 YUV
     YUY2,
+    /// `D3DFMT_CxV8U8`
     CXV8U8,
 }
 

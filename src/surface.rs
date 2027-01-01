@@ -33,15 +33,22 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum CubemapFace {
+    /// +X.
     PositiveX = 0,
+    /// -X.
     NegativeX = 1,
+    /// +Y.
     PositiveY = 2,
+    /// -Y.
     NegativeY = 3,
+    /// +Z.
     PositiveZ = 4,
+    /// -Z.
     NegativeZ = 5,
 }
 
 impl CubemapFace {
+    /// All six faces, in file order.
     pub const ALL: [CubemapFace; 6] = [
         CubemapFace::PositiveX,
         CubemapFace::NegativeX,
@@ -51,6 +58,7 @@ impl CubemapFace {
         CubemapFace::NegativeZ,
     ];
 
+    /// The face with this index, 0 to 5.
     pub fn from_index(index: u32) -> Result<CubemapFace, Error> {
         match index {
             0 => Ok(CubemapFace::PositiveX),
@@ -63,6 +71,7 @@ impl CubemapFace {
         }
     }
 
+    /// The index of this face in the file, 0 to 5.
     pub fn index(self) -> u32 {
         self as u32
     }
@@ -75,16 +84,21 @@ impl CubemapFace {
 /// - `face` — cubemap face 0..5 ([`CubemapFace`]); must be `0` for non-cubemaps
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SubresourceId {
+    /// Mip level; 0 is the largest.
     pub mip: u32,
+    /// Array layer, or cube index for cubemaps.
     pub layer: u32,
+    /// Cubemap face, 0 to 5; 0 for everything else.
     pub face: u32,
 }
 
 impl SubresourceId {
+    /// A subresource by its three indices.
     pub const fn new(mip: u32, layer: u32, face: u32) -> Self {
         Self { mip, layer, face }
     }
 
+    /// A mip level of an array layer, for textures that are not cubemaps.
     pub const fn mip_layer(mip: u32, layer: u32) -> Self {
         Self {
             mip,
@@ -93,6 +107,7 @@ impl SubresourceId {
         }
     }
 
+    /// A mip level of one face of a cube.
     pub const fn cubemap(mip: u32, layer: u32, face: CubemapFace) -> Self {
         Self {
             mip,
@@ -106,10 +121,15 @@ impl SubresourceId {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct SurfaceView<'a> {
+    /// Which subresource this is.
     pub id: SubresourceId,
+    /// Width of this mip level in pixels.
     pub width: u32,
+    /// Height of this mip level in pixels.
     pub height: u32,
+    /// Depth of this mip level, or 1.
     pub depth: u32,
+    /// The bytes as stored: rows of pixels or blocks, slice after slice.
     pub data: &'a [u8],
 }
 
@@ -350,9 +370,14 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> DdsBase<D> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct SurfaceViewMut<'a> {
+    /// Which subresource this is.
     pub id: SubresourceId,
+    /// Width of this mip level in pixels.
     pub width: u32,
+    /// Height of this mip level in pixels.
     pub height: u32,
+    /// Depth of this mip level, or 1.
     pub depth: u32,
+    /// The bytes as stored: rows of pixels or blocks, slice after slice.
     pub data: &'a mut [u8],
 }

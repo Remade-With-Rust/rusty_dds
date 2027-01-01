@@ -12,9 +12,13 @@ const MAGIC: [u8; 4] = [0x13, 0xAB, 0xA1, 0x5C];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AstcFile<'a> {
+    /// Block size.
     pub footprint: AstcFootprint,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// Depth in pixels; 1 for 2D.
     pub depth: u32,
     /// Exactly the payload the dimensions imply; trailing bytes are ignored.
     pub data: &'a [u8],

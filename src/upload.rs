@@ -27,6 +27,7 @@ pub struct GpuFormat {
     pub block_width: u32,
     /// Block height in texels.
     pub block_height: u32,
+    /// Whether the format stores blocks rather than pixels.
     pub compressed: bool,
 }
 
@@ -44,11 +45,17 @@ pub enum UploadPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UploadPlan {
+    /// Which subresource this uploads.
     pub id: SubresourceId,
+    /// Whether to upload the stored bytes or decoded pixels.
     pub path: UploadPath,
+    /// Format of the GPU texture.
     pub format: GpuFormat,
+    /// Width of this mip level in pixels.
     pub width: u32,
+    /// Height of this mip level in pixels.
     pub height: u32,
+    /// Depth of this mip level, or 1.
     pub depth: u32,
     /// Byte offset into [`DdsBase::data`](crate::DdsBase::data) for [`UploadPath::Compressed`].
     /// For [`UploadPath::DecodedRgba8`], always `0` (buffer is the decode output).

@@ -15,8 +15,11 @@ use crate::{Error, ImageRgba8, ImageRgbaF32};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AstcSurface<'a> {
+    /// Block size.
     pub footprint: AstcFootprint,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// 1 for 2D; the slice count of a 3D texture.
     pub depth: u32,

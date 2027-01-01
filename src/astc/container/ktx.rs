@@ -69,8 +69,11 @@ pub fn from_gl_internal_format(f: u32) -> Option<(AstcFootprint, bool)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VkAstcKind {
+    /// `UNORM`: linear, 8 bits per channel.
     Unorm,
+    /// `SRGB`: sRGB, 8 bits per channel.
     Srgb,
+    /// `SFLOAT`: floating point.
     Sfloat,
 }
 
@@ -126,9 +129,13 @@ fn mip(v: u32, level: u32) -> u32 {
 /// A parsed KTX 1.0 file holding ASTC data, borrowed.
 #[derive(Debug, Clone)]
 pub struct KtxView<'a> {
+    /// Block size.
     pub footprint: AstcFootprint,
+    /// Whether the colours are sRGB.
     pub srgb: bool,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// 1 for 2D.
     pub depth: u32,
@@ -144,6 +151,7 @@ pub struct KtxView<'a> {
 }
 
 impl<'a> KtxView<'a> {
+    /// Reads the header and checks that every level is present. Nothing is copied.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < 64 {
             return Err(Error::ShortFile);
@@ -330,15 +338,23 @@ fn le64(b: &[u8], off: usize) -> Result<u64, Error> {
 /// A parsed KTX 2.0 file holding ASTC data, borrowed.
 #[derive(Debug, Clone)]
 pub struct Ktx2View<'a> {
+    /// Block size.
     pub footprint: AstcFootprint,
+    /// Whether the colours are sRGB.
     pub srgb: bool,
     /// The format is `SFLOAT` (or the DFD says float samples): HDR content.
     pub hdr: bool,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// Depth in pixels; 1 for 2D.
     pub depth: u32,
+    /// Array layers (at least 1).
     pub layers: u32,
+    /// 1, or 6 for a cube map.
     pub faces: u32,
+    /// Mip levels (at least 1).
     pub levels: u32,
     /// `(byteOffset, byteLength)` of each level.
     level_index: Vec<(usize, usize)>,
@@ -349,6 +365,10 @@ const KHR_DF_MODEL_ASTC: u32 = 162;
 const KHR_DF_TRANSFER_SRGB: u32 = 2;
 
 impl<'a> Ktx2View<'a> {
+    /// Reads the header and checks that every level is present. Nothing is copied.
+    ///
+    /// A file with Zstandard or zlib supercompression has to go through
+    /// [`ktx2_inflate`] first.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < 80 {
             return Err(Error::ShortFile);

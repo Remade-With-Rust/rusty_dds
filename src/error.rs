@@ -22,14 +22,22 @@
 
 use std::fmt;
 
+/// What can go wrong when reading, decoding, encoding or planning an upload.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Reading or writing failed.
     Io(std::io::Error),
+    /// The data does not start with the magic number of the format.
     BadMagicNumber,
+    /// A header field or an argument has an impossible value; the text names it.
     InvalidField(String),
+    /// The data ends before the header does.
     ShortFile,
+    /// This operation does not exist for this format.
     UnsupportedFormat,
+    /// The mip level, layer, face or size does not exist, or is larger than this
+    /// machine can address.
     OutOfBounds,
     /// Payload is shorter than the layout implied by the headers.
     TruncatedData,
@@ -37,7 +45,9 @@ pub enum Error {
     /// (see [`crate::Dds::read_limited`]). `at_least` is a lower bound: the
     /// read stops at the budget rather than measuring the whole stream.
     SizeLimitExceeded {
+        /// The limit the caller gave, in bytes.
         limit: usize,
+        /// Bytes seen before reading stopped.
         at_least: usize,
     },
 }

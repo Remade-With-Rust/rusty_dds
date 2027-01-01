@@ -3,6 +3,40 @@
 All notable changes to `rusty_dds`. Dates are release dates; every performance
 figure is reproducible from the repo with the command given beside it.
 
+## [1.0.0-rc.1](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.7...v1.0.0-rc.1) - 2027-01-01
+
+Most programs only change the version number. Everything that can break one is in
+[docs/migration-1.0.md](docs/migration-1.0.md).
+
+### Breaking
+
+- `get_main_texture_size` and `get_array_stride` return `u64`. Textures past 4 GiB work.
+- `ImageRgba8`, `ImageRgbaF32` and `VkAstcKind` are `#[non_exhaustive]`; the images have a `new`.
+- `num_traits` no longer shows in the API: `DxgiFormat`, `AlphaMode` and `D3D10ResourceDimension` have
+  their own `from_u32`.
+- Removed: `Error::General`, `Error::Fmt` and their conversions, the `reference` module for BCn, and the
+  deprecated programs `ddsinfo` and `retag`. Feature `tuning` is now `__tuning`.
+
+### Encoded bytes
+
+- BC1 and BC7 with RDO change: the bytes no longer depend on the number of cores.
+- BC6H changes for values near the largest it can hold, which now come out more accurate.
+- All other encodes give the same bytes as 0.11.7.
+
+### Fixed
+
+- Encoding images of 512 blocks or more panicked on WebAssembly.
+- RDO on BC7 without the `decode` feature was ignored; now it is an error.
+- `ImageRgba8::pixel` on images past 2^30 pixels, and `Header::new_*` for sizes a header cannot hold.
+
+### Added
+
+- Feature `ktx2-zlib`: opens zlib-compressed KTX2 files with `rusty_zlib`.
+- [docs/stability.md](docs/stability.md): what 1.x guarantees. [SECURITY.md](SECURITY.md): how to report a
+  security problem.
+- Documentation for every public item.
+- `FourCC` is `Copy`, `Eq` and `Hash`; `Header`, `Header10` and `PixelFormat` are `PartialEq` and `Eq`.
+
 ## [0.11.7](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.6...v0.11.7) - 2027-01-01
 
 ### Performance

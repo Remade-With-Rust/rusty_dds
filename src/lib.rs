@@ -20,25 +20,69 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-//! The main entry point for this library is the [`Dds`] type.
+//! Read, write, decode and encode DirectDraw Surface (`.dds`) textures, and ASTC
+//! textures in DDS, `.astc` and KTX files.
+//!
+//! - [`Dds`] owns a texture; [`DdsView`] borrows one from bytes you already have.
+//! - [`SubresourceId`] names one mip level, layer and face of it.
+//! - [`Dds::decode_rgba8`] and [`Dds::decode_rgba_f32`] give pixels.
+//! - [`Dds::encode_from_rgba8`] with an [`EncodeLayout`] makes a texture.
+//! - [`Dds::upload_plan_compressed`] says how to copy one to a GPU.
+//! - The [`astc`] module decodes and encodes ASTC and reads its containers.
+//!
+//! ```
+//! use rusty_dds::{Dds, DecodeContent, EncodeLayout, SubresourceId};
+//!
+//! let pixels = vec![200u8; 64 * 64 * 4]; // R, G, B, A
+//! let dds = Dds::encode_from_rgba8(&pixels, EncodeLayout::flat_2d(DecodeContent::Bc7, 64, 64))?;
+//! let mut file = Vec::new();
+//! dds.write(&mut file)?;
+//!
+//! let image = Dds::read(&file[..])?.decode_rgba8(SubresourceId::mip_layer(0, 0))?;
+//! assert_eq!((image.width, image.height), (64, 64));
+//! # Ok::<(), rusty_dds::Error>(())
+//! ```
+//!
+//! For files from people you do not know, use [`Dds::read_limited`]: it stops at
+//! a size you choose.
 //!
 //! # Features
 //!
 //! | Feature | Default | Provides |
 //! |---------|---------|----------|
-//! | `decode` | yes | [`Dds::decode_rgba8`], `bcdec_rs` BCn kernels |
-//! | `encode` | yes | [`Dds::encode_from_rgba8`], [`EncodeLayout`] |
+//! | `decode` | yes | Decoding to 8-bit and float pixels |
+//! | `encode` | yes | Encoding BC1 to BC7, with optional rate-distortion optimization |
+//! | `astc` | yes | The [`astc`] module; needs `decode`, and `encode` to encode |
+//! | `simd` | yes | AVX2 and NEON code, chosen at run time; same output. Off: no `unsafe` in the crate |
+//! | `ktx2-zstd` | no | Zstandard-compressed KTX2 files; needs Rust 1.85 |
+//! | `ktx2-zlib` | no | zlib-compressed KTX2 files; needs Rust 1.75 |
 //!
-//! Container parse/compose, surfaces, content classification, and GPU upload
-//! plans are always available. Use `default-features = false, features = ["decode"]`
-//! for loaders / WASM that never encode.
+//! Reading and writing files, surfaces and GPU upload plans are always there.
+//! Features whose name starts with `__` are not part of the API.
+//!
+//! # Stability
+//!
+//! What stays the same within 1.x, for the API and for the encoded bytes, is in
+//! [docs/stability.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/stability.md).
 
+#![cfg_attr(not(feature = "__astc_internals"), warn(missing_docs))]
+// Parts shared by several features have fewer users when one of them is off.
+// The default build still reports anything nobody uses.
+#![cfg_attr(
+    not(all(
+        feature = "decode",
+        feature = "encode",
+        feature = "simd",
+        feature = "astc"
+    )),
+    allow(dead_code)
+)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // The memory-safety claim is compiler-enforced, not asserted: without the
 // `simd` feature the crate cannot contain a single `unsafe` block. With it,
-// `unsafe` is confined to the `#[target_feature]` AVX2 kernels in
-// `encode::blocks::simd`, each proven bit-exact against its scalar twin and
-// reachable only behind a runtime CPU check.
+// `unsafe` is confined to the `#[target_feature]` AVX2 and NEON kernels, each
+// proven bit-exact against its scalar twin and reachable only behind a runtime
+// CPU check.
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
 
 #[macro_use]
@@ -120,8 +164,11 @@ use std::ops::Range;
 #[derive(Clone)]
 pub struct DdsBase<D = Vec<u8>> {
     // magic is implicit
+    /// The `DDS_HEADER`.
     pub header: Header,
+    /// The DX10 extension header, present when the FourCC is `DX10`.
     pub header10: Option<Header10>,
+    /// The pixels: every subresource, in file order.
     pub data: D,
 }
 
@@ -158,26 +205,43 @@ pub type DdsView<'a> = DdsBase<&'a [u8]>;
 /// Parameters for Dds::new_d3d()
 #[derive(Debug, Clone)]
 pub struct NewD3dParams {
+    /// Height in pixels.
     pub height: u32,
+    /// Width in pixels.
     pub width: u32,
+    /// Depth of a volume texture; `None` for everything else.
     pub depth: Option<u32>,
+    /// Pixel format.
     pub format: D3DFormat,
+    /// Number of mip levels; `None` means one.
     pub mipmap_levels: Option<u32>,
+    /// Cubemap and volume flags to write; `None` writes none.
     pub caps2: Option<Caps2>,
 }
 
 /// Parameters for Dds::new_dxgi()
 #[derive(Debug, Clone)]
 pub struct NewDxgiParams {
+    /// Height in pixels.
     pub height: u32,
+    /// Width in pixels.
     pub width: u32,
+    /// Depth of a volume texture; `None` for everything else.
     pub depth: Option<u32>,
+    /// Pixel format.
     pub format: DxgiFormat,
+    /// Number of mip levels; `None` means one.
     pub mipmap_levels: Option<u32>,
+    /// Number of array layers; `None` means one. For a cubemap: six times the
+    /// number of cubes.
     pub array_layers: Option<u32>,
+    /// Cubemap and volume flags to write; `None` writes none.
     pub caps2: Option<Caps2>,
+    /// Whether the layers are cubemap faces.
     pub is_cubemap: bool,
+    /// 1D, 2D or 3D. 2D for cubemaps.
     pub resource_dimension: D3D10ResourceDimension,
+    /// What the alpha channel means.
     pub alpha_mode: AlphaMode,
 }
 
@@ -496,18 +560,23 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         }
     }
 
+    /// Width of the largest mip level in pixels.
     pub fn get_width(&self) -> u32 {
         self.header.width
     }
 
+    /// Height of the largest mip level in pixels.
     pub fn get_height(&self) -> u32 {
         self.header.height
     }
 
+    /// Depth of a volume texture, or 1.
     pub fn get_depth(&self) -> u32 {
         self.header.depth.unwrap_or(1)
     }
 
+    /// Bits per pixel, for formats stored pixel by pixel. `None` for block
+    /// formats. An unknown format gives what the header says.
     pub fn get_bits_per_pixel(&self) -> Option<u32> {
         // Try format first
         if let Some(format) = self.format_of() {
@@ -522,6 +591,8 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         None
     }
 
+    /// Bytes in one row of the largest mip level. For block formats: one row of
+    /// blocks. `None` if the format is unknown or the width is impossible.
     pub fn get_pitch(&self) -> Option<u32> {
         // Try format first
         if let Some(format) = self.format_of() {
@@ -546,6 +617,8 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         None
     }
 
+    /// Rows of pixels that one [pitch](Self::get_pitch) covers: 1, or the block
+    /// height.
     pub fn get_pitch_height(&self) -> u32 {
         if let Some(format) = self.format_of() {
             format.get_pitch_height()
@@ -554,6 +627,8 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         }
     }
 
+    /// Bytes of the largest mip level of one layer. `None` if the format is
+    /// unknown.
     pub fn get_main_texture_size(&self) -> Option<u64> {
         // A planar surface has more rows than its height in pixels.
         if let Some(f) = self.format_of() {
@@ -570,6 +645,8 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         )
     }
 
+    /// Bytes of one array layer (or cubemap face) with all its mip levels: the
+    /// distance between two layers in [`data`](Self::data).
     pub fn get_array_stride(&self) -> Result<u64, Error> {
         if self.has_exact_mip_chain() {
             return self
@@ -629,6 +706,8 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         Some(size)
     }
 
+    /// Number of array layers as the file states it. For a cubemap with a DX10
+    /// header this is the number of cubes; without one it is 6.
     pub fn get_num_array_layers(&self) -> u32 {
         if let Some(ref h10) = self.header10 {
             h10.array_size
@@ -639,10 +718,12 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         }
     }
 
+    /// Number of mip levels, the largest one included.
     pub fn get_num_mipmap_levels(&self) -> u32 {
         self.header.mip_map_count.unwrap_or(1) // 1: just the main image
     }
 
+    /// Bytes of the smallest possible mip level: one pixel or one block.
     pub fn get_min_mipmap_size_in_bytes(&self) -> u32 {
         if let Some(format) = self.format_of() {
             if let Some(min) = format.get_minimum_mipmap_size_in_bytes() {

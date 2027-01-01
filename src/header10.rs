@@ -27,21 +27,33 @@ use std::fmt;
 use std::io::{Read, Write};
 
 crate::c_enum::c_enum! {
+/// `D3D10_RESOURCE_DIMENSION`: what kind of resource the file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum D3D10ResourceDimension {
+    /// Not stated.
     Unknown = 0,
+    /// A buffer, not a texture.
     Buffer = 1,
+    /// A 1D texture.
     Texture1D = 2,
+    /// A 2D texture, an array of them, or a cubemap.
     Texture2D = 3,
+    /// A volume texture.
     Texture3D = 4,
 }
 }
 
+/// The 20-byte `DDS_HEADER_DXT10` that follows the [`Header`](crate::Header) when
+/// its FourCC is `DX10`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Header10 {
+    /// Pixel format.
     pub dxgi_format: DxgiFormat,
+    /// 1D, 2D or 3D.
     pub resource_dimension: D3D10ResourceDimension,
+    /// Whether the layers are cubemap faces.
     pub misc_flag: MiscFlag,
+    /// Number of layers; for a cubemap, number of cubes.
     pub array_size: u32,
     /// This is called misc_flags2 in the official documentation
     pub alpha_mode: AlphaMode,
@@ -72,6 +84,7 @@ impl Default for Header10 {
 }
 
 impl Header10 {
+    /// A header from its values. `array_size` counts cubes if `is_cubemap`.
     pub fn new(
         format: DxgiFormat,
         is_cubemap: bool,
@@ -92,6 +105,7 @@ impl Header10 {
         }
     }
 
+    /// Reads the 20-byte structure.
     pub fn read<R: Read>(mut r: R) -> Result<Header10, Error> {
         let dxgi_format = r.read_u32::<LittleEndian>()?;
         let resource_dimension = r.read_u32::<LittleEndian>()?;
@@ -117,6 +131,7 @@ impl Header10 {
         })
     }
 
+    /// Writes the 20-byte structure.
     pub fn write<W: Write>(&self, w: &mut W) -> Result<(), Error> {
         w.write_u32::<LittleEndian>(self.dxgi_format as u32)?;
         w.write_u32::<LittleEndian>(self.resource_dimension as u32)?;
@@ -128,6 +143,7 @@ impl Header10 {
 }
 
 bitflags! {
+    /// `miscFlag` of a [`Header10`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct MiscFlag: u32 {
         /// 2D Texture is a cube-map texture
@@ -136,13 +152,18 @@ bitflags! {
 }
 
 crate::c_enum::c_enum! {
-#[allow(non_camel_case_types)]
+/// `DDS_ALPHA_MODE`: what the alpha channel means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlphaMode {
+    /// Not stated.
     Unknown = 0x0,
+    /// Ordinary transparency, colours not multiplied by it.
     Straight = 0x1,
+    /// Transparency, and the colours are already multiplied by it.
     PreMultiplied = 0x2,
+    /// Alpha is 1 everywhere.
     Opaque = 0x3,
+    /// Not transparency: the application gives it a meaning.
     Custom = 0x4,
 }
 }

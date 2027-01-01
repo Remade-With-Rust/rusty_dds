@@ -24,175 +24,341 @@ use super::pixel_format::{FourCC, PixelFormat};
 use super::DataFormat;
 
 crate::c_enum::c_enum! {
+/// `DXGI_FORMAT`: the format in a DX10 header, as its number there.
+///
+/// The `ASTC_*` values are not Microsoft's. They are the numbers other tools
+/// use for ASTC in DDS files.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 #[non_exhaustive]
 pub enum DxgiFormat {
+    /// `DXGI_FORMAT_UNKNOWN`
     Unknown                     = 0,
+    /// `DXGI_FORMAT_R32G32B32A32_TYPELESS`
     R32G32B32A32_Typeless       = 1,
+    /// `DXGI_FORMAT_R32G32B32A32_FLOAT`
     R32G32B32A32_Float          = 2,
+    /// `DXGI_FORMAT_R32G32B32A32_UINT`
     R32G32B32A32_UInt           = 3,
+    /// `DXGI_FORMAT_R32G32B32A32_SINT`
     R32G32B32A32_SInt           = 4,
+    /// `DXGI_FORMAT_R32G32B32_TYPELESS`
     R32G32B32_Typeless          = 5,
+    /// `DXGI_FORMAT_R32G32B32_FLOAT`
     R32G32B32_Float             = 6,
+    /// `DXGI_FORMAT_R32G32B32_UINT`
     R32G32B32_UInt              = 7,
+    /// `DXGI_FORMAT_R32G32B32_SINT`
     R32G32B32_SInt              = 8,
+    /// `DXGI_FORMAT_R16G16B16A16_TYPELESS`
     R16G16B16A16_Typeless       = 9,
+    /// `DXGI_FORMAT_R16G16B16A16_FLOAT`
     R16G16B16A16_Float          = 10,
+    /// `DXGI_FORMAT_R16G16B16A16_UNORM`
     R16G16B16A16_UNorm          = 11,
+    /// `DXGI_FORMAT_R16G16B16A16_UINT`
     R16G16B16A16_UInt           = 12,
+    /// `DXGI_FORMAT_R16G16B16A16_SNORM`
     R16G16B16A16_SNorm          = 13,
+    /// `DXGI_FORMAT_R16G16B16A16_SINT`
     R16G16B16A16_SInt           = 14,
+    /// `DXGI_FORMAT_R32G32_TYPELESS`
     R32G32_Typeless             = 15,
+    /// `DXGI_FORMAT_R32G32_FLOAT`
     R32G32_Float                = 16,
+    /// `DXGI_FORMAT_R32G32_UINT`
     R32G32_UInt                 = 17,
+    /// `DXGI_FORMAT_R32G32_SINT`
     R32G32_SInt                 = 18,
+    /// `DXGI_FORMAT_R32G8X24_TYPELESS`
     R32G8X24_Typeless           = 19,
+    /// `DXGI_FORMAT_D32_FLOAT_S8X24_UINT`
     D32_Float_S8X24_UInt        = 20,
+    /// `DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS`
     R32_Float_X8X24_Typeless    = 21,
+    /// `DXGI_FORMAT_X32_TYPELESS_G8X24_UINT`
     X32_Typeless_G8X24_UInt     = 22,
+    /// `DXGI_FORMAT_R10G10B10A2_TYPELESS`
     R10G10B10A2_Typeless        = 23,
+    /// `DXGI_FORMAT_R10G10B10A2_UNORM`
     R10G10B10A2_UNorm           = 24,
+    /// `DXGI_FORMAT_R10G10B10A2_UINT`
     R10G10B10A2_UInt            = 25,
+    /// `DXGI_FORMAT_R11G11B10_FLOAT`
     R11G11B10_Float             = 26,
+    /// `DXGI_FORMAT_R8G8B8A8_TYPELESS`
     R8G8B8A8_Typeless           = 27,
+    /// `DXGI_FORMAT_R8G8B8A8_UNORM`
     R8G8B8A8_UNorm              = 28,
+    /// `DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`
     R8G8B8A8_UNorm_sRGB         = 29,
+    /// `DXGI_FORMAT_R8G8B8A8_UINT`
     R8G8B8A8_UInt               = 30,
+    /// `DXGI_FORMAT_R8G8B8A8_SNORM`
     R8G8B8A8_SNorm              = 31,
+    /// `DXGI_FORMAT_R8G8B8A8_SINT`
     R8G8B8A8_SInt               = 32,
+    /// `DXGI_FORMAT_R16G16_TYPELESS`
     R16G16_Typeless             = 33,
+    /// `DXGI_FORMAT_R16G16_FLOAT`
     R16G16_Float                = 34,
+    /// `DXGI_FORMAT_R16G16_UNORM`
     R16G16_UNorm                = 35,
+    /// `DXGI_FORMAT_R16G16_UINT`
     R16G16_UInt                 = 36,
+    /// `DXGI_FORMAT_R16G16_SNORM`
     R16G16_SNorm                = 37,
+    /// `DXGI_FORMAT_R16G16_SINT`
     R16G16_SInt                 = 38,
+    /// `DXGI_FORMAT_R32_TYPELESS`
     R32_Typeless                = 39,
+    /// `DXGI_FORMAT_D32_FLOAT`
     D32_Float                   = 40,
+    /// `DXGI_FORMAT_R32_FLOAT`
     R32_Float                   = 41,
+    /// `DXGI_FORMAT_R32_UINT`
     R32_UInt                    = 42,
+    /// `DXGI_FORMAT_R32_SINT`
     R32_SInt                    = 43,
+    /// `DXGI_FORMAT_R24G8_TYPELESS`
     R24G8_Typeless              = 44,
+    /// `DXGI_FORMAT_D24_UNORM_S8_UINT`
     D24_UNorm_S8_UInt           = 45,
+    /// `DXGI_FORMAT_R24_UNORM_X8_TYPELESS`
     R24_UNorm_X8_Typeless       = 46,
+    /// `DXGI_FORMAT_X24_TYPELESS_G8_UINT`
     X24_Typeless_G8_UInt        = 47,
+    /// `DXGI_FORMAT_R8G8_TYPELESS`
     R8G8_Typeless               = 48,
+    /// `DXGI_FORMAT_R8G8_UNORM`
     R8G8_UNorm                  = 49,
+    /// `DXGI_FORMAT_R8G8_UINT`
     R8G8_UInt                   = 50,
+    /// `DXGI_FORMAT_R8G8_SNORM`
     R8G8_SNorm                  = 51,
+    /// `DXGI_FORMAT_R8G8_SINT`
     R8G8_SInt                   = 52,
+    /// `DXGI_FORMAT_R16_TYPELESS`
     R16_Typeless                = 53,
+    /// `DXGI_FORMAT_R16_FLOAT`
     R16_Float                   = 54,
+    /// `DXGI_FORMAT_D16_UNORM`
     D16_UNorm                   = 55,
+    /// `DXGI_FORMAT_R16_UNORM`
     R16_UNorm                   = 56,
+    /// `DXGI_FORMAT_R16_UINT`
     R16_UInt                    = 57,
+    /// `DXGI_FORMAT_R16_SNORM`
     R16_SNorm                   = 58,
+    /// `DXGI_FORMAT_R16_SINT`
     R16_SInt                    = 59,
+    /// `DXGI_FORMAT_R8_TYPELESS`
     R8_Typeless                 = 60,
+    /// `DXGI_FORMAT_R8_UNORM`
     R8_UNorm                    = 61,
+    /// `DXGI_FORMAT_R8_UINT`
     R8_UInt                     = 62,
+    /// `DXGI_FORMAT_R8_SNORM`
     R8_SNorm                    = 63,
+    /// `DXGI_FORMAT_R8_SINT`
     R8_SInt                     = 64,
+    /// `DXGI_FORMAT_A8_UNORM`
     A8_UNorm                    = 65,
+    /// `DXGI_FORMAT_R1_UNORM`
     R1_UNorm                    = 66,
+    /// `DXGI_FORMAT_R9G9B9E5_SHAREDEXP`
     R9G9B9E5_SharedExp          = 67,
+    /// `DXGI_FORMAT_R8G8_B8G8_UNORM`
     R8G8_B8G8_UNorm             = 68,
+    /// `DXGI_FORMAT_G8R8_G8B8_UNORM`
     G8R8_G8B8_UNorm             = 69,
+    /// `DXGI_FORMAT_BC1_TYPELESS`
     BC1_Typeless                = 70,
+    /// `DXGI_FORMAT_BC1_UNORM`
     BC1_UNorm                   = 71,
+    /// `DXGI_FORMAT_BC1_UNORM_SRGB`
     BC1_UNorm_sRGB              = 72,
+    /// `DXGI_FORMAT_BC2_TYPELESS`
     BC2_Typeless                = 73,
+    /// `DXGI_FORMAT_BC2_UNORM`
     BC2_UNorm                   = 74,
+    /// `DXGI_FORMAT_BC2_UNORM_SRGB`
     BC2_UNorm_sRGB              = 75,
+    /// `DXGI_FORMAT_BC3_TYPELESS`
     BC3_Typeless                = 76,
+    /// `DXGI_FORMAT_BC3_UNORM`
     BC3_UNorm                   = 77,
+    /// `DXGI_FORMAT_BC3_UNORM_SRGB`
     BC3_UNorm_sRGB              = 78,
+    /// `DXGI_FORMAT_BC4_TYPELESS`
     BC4_Typeless                = 79,
+    /// `DXGI_FORMAT_BC4_UNORM`
     BC4_UNorm                   = 80,
+    /// `DXGI_FORMAT_BC4_SNORM`
     BC4_SNorm                   = 81,
+    /// `DXGI_FORMAT_BC5_TYPELESS`
     BC5_Typeless                = 82,
+    /// `DXGI_FORMAT_BC5_UNORM`
     BC5_UNorm                   = 83,
+    /// `DXGI_FORMAT_BC5_SNORM`
     BC5_SNorm                   = 84,
+    /// `DXGI_FORMAT_B5G6R5_UNORM`
     B5G6R5_UNorm                = 85,
+    /// `DXGI_FORMAT_B5G5R5A1_UNORM`
     B5G5R5A1_UNorm              = 86,
+    /// `DXGI_FORMAT_B8G8R8A8_UNORM`
     B8G8R8A8_UNorm              = 87,
+    /// `DXGI_FORMAT_B8G8R8X8_UNORM`
     B8G8R8X8_UNorm              = 88,
+    /// `DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM`
     R10G10B10_XR_Bias_A2_UNorm  = 89,
+    /// `DXGI_FORMAT_B8G8R8A8_TYPELESS`
     B8G8R8A8_Typeless           = 90,
+    /// `DXGI_FORMAT_B8G8R8A8_UNORM_SRGB`
     B8G8R8A8_UNorm_sRGB         = 91,
+    /// `DXGI_FORMAT_B8G8R8X8_TYPELESS`
     B8G8R8X8_Typeless           = 92,
+    /// `DXGI_FORMAT_B8G8R8X8_UNORM_SRGB`
     B8G8R8X8_UNorm_sRGB         = 93,
+    /// `DXGI_FORMAT_BC6H_TYPELESS`
     BC6H_Typeless               = 94,
+    /// `DXGI_FORMAT_BC6H_UF16`
     BC6H_UF16                   = 95,
+    /// `DXGI_FORMAT_BC6H_SF16`
     BC6H_SF16                   = 96,
+    /// `DXGI_FORMAT_BC7_TYPELESS`
     BC7_Typeless                = 97,
+    /// `DXGI_FORMAT_BC7_UNORM`
     BC7_UNorm                   = 98,
+    /// `DXGI_FORMAT_BC7_UNORM_SRGB`
     BC7_UNorm_sRGB              = 99,
+    /// `DXGI_FORMAT_AYUV`
     AYUV                        = 100,
+    /// `DXGI_FORMAT_Y410`
     Y410                        = 101,
+    /// `DXGI_FORMAT_Y416`
     Y416                        = 102,
+    /// `DXGI_FORMAT_NV12`
     NV12                        = 103,
+    /// `DXGI_FORMAT_P010`
     P010                        = 104,
+    /// `DXGI_FORMAT_P016`
     P016                        = 105,
+    /// `DXGI_FORMAT_420_OPAQUE`
     Format_420_Opaque           = 106,
+    /// `DXGI_FORMAT_YUY2`
     YUY2                        = 107,
+    /// `DXGI_FORMAT_Y210`
     Y210                        = 108,
+    /// `DXGI_FORMAT_Y216`
     Y216                        = 109,
+    /// `DXGI_FORMAT_NV11`
     NV11                        = 110,
+    /// `DXGI_FORMAT_AI44`
     AI44                        = 111,
+    /// `DXGI_FORMAT_IA44`
     IA44                        = 112,
+    /// `DXGI_FORMAT_P8`
     P8                          = 113,
+    /// `DXGI_FORMAT_A8P8`
     A8P8                        = 114,
+    /// `DXGI_FORMAT_B4G4R4A4_UNORM`
     B4G4R4A4_UNorm              = 115,
+    /// `DXGI_FORMAT_P208`
     P208                        = 130,
+    /// `DXGI_FORMAT_V208`
     V208                        = 131,
+    /// `DXGI_FORMAT_V408`
     V408                        = 132,
     // ASTC: not a Microsoft-defined DXGI format. These are the de facto
     // values (image-rs/image-dds, and the tools it interoperates with): three
     // per footprint, four apart. See docs/formats.md.
+    /// ASTC 4x4 blocks, typeless.
     ASTC_4X4_Typeless           = 133,
+    /// ASTC 4x4 blocks, linear.
     ASTC_4X4_UNorm              = 134,
+    /// ASTC 4x4 blocks, sRGB.
     ASTC_4X4_UNorm_sRGB         = 135,
+    /// ASTC 5x4 blocks, typeless.
     ASTC_5X4_Typeless           = 137,
+    /// ASTC 5x4 blocks, linear.
     ASTC_5X4_UNorm              = 138,
+    /// ASTC 5x4 blocks, sRGB.
     ASTC_5X4_UNorm_sRGB         = 139,
+    /// ASTC 5x5 blocks, typeless.
     ASTC_5X5_Typeless           = 141,
+    /// ASTC 5x5 blocks, linear.
     ASTC_5X5_UNorm              = 142,
+    /// ASTC 5x5 blocks, sRGB.
     ASTC_5X5_UNorm_sRGB         = 143,
+    /// ASTC 6x5 blocks, typeless.
     ASTC_6X5_Typeless           = 145,
+    /// ASTC 6x5 blocks, linear.
     ASTC_6X5_UNorm              = 146,
+    /// ASTC 6x5 blocks, sRGB.
     ASTC_6X5_UNorm_sRGB         = 147,
+    /// ASTC 6x6 blocks, typeless.
     ASTC_6X6_Typeless           = 149,
+    /// ASTC 6x6 blocks, linear.
     ASTC_6X6_UNorm              = 150,
+    /// ASTC 6x6 blocks, sRGB.
     ASTC_6X6_UNorm_sRGB         = 151,
+    /// ASTC 8x5 blocks, typeless.
     ASTC_8X5_Typeless           = 153,
+    /// ASTC 8x5 blocks, linear.
     ASTC_8X5_UNorm              = 154,
+    /// ASTC 8x5 blocks, sRGB.
     ASTC_8X5_UNorm_sRGB         = 155,
+    /// ASTC 8x6 blocks, typeless.
     ASTC_8X6_Typeless           = 157,
+    /// ASTC 8x6 blocks, linear.
     ASTC_8X6_UNorm              = 158,
+    /// ASTC 8x6 blocks, sRGB.
     ASTC_8X6_UNorm_sRGB         = 159,
+    /// ASTC 8x8 blocks, typeless.
     ASTC_8X8_Typeless           = 161,
+    /// ASTC 8x8 blocks, linear.
     ASTC_8X8_UNorm              = 162,
+    /// ASTC 8x8 blocks, sRGB.
     ASTC_8X8_UNorm_sRGB         = 163,
+    /// ASTC 10x5 blocks, typeless.
     ASTC_10X5_Typeless          = 165,
+    /// ASTC 10x5 blocks, linear.
     ASTC_10X5_UNorm             = 166,
+    /// ASTC 10x5 blocks, sRGB.
     ASTC_10X5_UNorm_sRGB        = 167,
+    /// ASTC 10x6 blocks, typeless.
     ASTC_10X6_Typeless          = 169,
+    /// ASTC 10x6 blocks, linear.
     ASTC_10X6_UNorm             = 170,
+    /// ASTC 10x6 blocks, sRGB.
     ASTC_10X6_UNorm_sRGB        = 171,
+    /// ASTC 10x8 blocks, typeless.
     ASTC_10X8_Typeless          = 173,
+    /// ASTC 10x8 blocks, linear.
     ASTC_10X8_UNorm             = 174,
+    /// ASTC 10x8 blocks, sRGB.
     ASTC_10X8_UNorm_sRGB        = 175,
+    /// ASTC 10x10 blocks, typeless.
     ASTC_10X10_Typeless         = 177,
+    /// ASTC 10x10 blocks, linear.
     ASTC_10X10_UNorm            = 178,
+    /// ASTC 10x10 blocks, sRGB.
     ASTC_10X10_UNorm_sRGB       = 179,
+    /// ASTC 12x10 blocks, typeless.
     ASTC_12X10_Typeless         = 181,
+    /// ASTC 12x10 blocks, linear.
     ASTC_12X10_UNorm            = 182,
+    /// ASTC 12x10 blocks, sRGB.
     ASTC_12X10_UNorm_sRGB       = 183,
+    /// ASTC 12x12 blocks, typeless.
     ASTC_12X12_Typeless         = 185,
+    /// ASTC 12x12 blocks, linear.
     ASTC_12X12_UNorm            = 186,
+    /// ASTC 12x12 blocks, sRGB.
     ASTC_12X12_UNorm_sRGB       = 187,
+    /// `DXGI_FORMAT_FORCE_UINT`
     Force_UInt                  = 0xffffffff_u32,
 }
 }
@@ -523,6 +689,7 @@ impl DxgiFormat {
         }
     }
 
+    /// The format of a file without a DX10 header, if its pixel format names one.
     pub fn try_from_pixel_format(pixel_format: &PixelFormat) -> Option<DxgiFormat> {
         if let Some(ref fourcc) = pixel_format.fourcc {
             match fourcc.0 {

@@ -1,39 +1,51 @@
-# Migrating from crates.io `ddsfile`
+# Migrating from `ddsfile`
 
-`rusty_dds` is a hard rename of the PistonDevelopers/`ddsfile` container lineage
-plus decode / encode / upload. There is **no** `ddsfile` compatibility facade
-crate — swap the dependency and import path.
-
-## Container API
-
-| `ddsfile` | `rusty_dds` |
-|-----------|-------------|
-| `ddsfile::Dds` | `rusty_dds::Dds` |
-| `Dds::read` / `write` | same |
-| `Header` / `Header10` / formats | same module layout under `rusty_dds` |
-
-Parse A/B: `cargo bench --bench parse_ab` compares this crate to crates.io
-`ddsfile` 0.5.2 on committed fixtures.
-
-## What you gain
-
-- `SubresourceId` / `surface()` fail-closed ranges
-- `decode_rgba8` / `encode_from_rgba8` (features `decode` / `encode`)
-- `upload_plan_compressed` / `upload_plan_decoded_rgba8`
-
-## Cargo.toml
+`rusty_dds` started as a fork of [`ddsfile`](https://crates.io/crates/ddsfile)
+and keeps its container API, so most code only needs a new import. It adds
+decoding, encoding and GPU upload plans.
 
 ```toml
 # before
-ddsfile = "0.5"
+ddsfile = "0.6"
 
 # after
-rusty_dds = "0.1"   # or { path = "…" } until published
-# optional: rusty_dds = { version = "0.1", default-features = false, features = ["decode"] }
+rusty_dds = "1"
+# reading and writing files only, like ddsfile:
+# rusty_dds = { version = "1", default-features = false }
 ```
 
-## Not a drop-in for `image_dds`
+```rust
+// before: use ddsfile::{Dds, DxgiFormat, NewDxgiParams};
+use rusty_dds::{Dds, DxgiFormat, NewDxgiParams};
+```
 
-`image_dds` is a higher-level image↔DDS converter (and may pull `intel_tex_2` for
-encode). `rusty_dds` is the container + pure-Rust LDR matrix + GPU pitch plans.
-Use both if you need their encode quality presets; do not expect identical APIs.
+## What is the same
+
+`Dds::read`, `write`, `new_d3d`, `new_dxgi`, the `get_*` methods, `Header`,
+`Header10`, `PixelFormat`, `FourCC`, the flag types, and the parameter structs
+with their fields.
+
+## What is different
+
+| `ddsfile` | `rusty_dds` |
+|---|---|
+| Sizes are `u32` | `get_main_texture_size` and `get_array_stride` are `u64` |
+| `DxgiFormat::from_u32` through `num_traits::FromPrimitive` | `DxgiFormat::from_u32`, no import needed |
+| `Error::General`, `Error::Fmt` | not there; `Error` is `#[non_exhaustive]`, so match it with a `_` arm |
+| Mip levels of block formats whose size is not a multiple of four are placed by quartering the level above | placed by their own size, as DirectXTex and GPUs do |
+
+## What you gain
+
+- `DdsView` reads a file without copying it.
+- `Dds::read_limited` stops at a size you choose, for files you do not trust.
+- `surface()` and `SubresourceId` find a mip level, layer or cube face.
+- `decode_rgba8`, `decode_rgba_f32` and `encode_from_rgba8`.
+- `upload_plan_compressed` gives offsets and pitches for Vulkan, wgpu and D3D.
+
+`cargo bench --bench parse_ab` compares the reading speed of the two.
+
+## Coming from `image_dds`
+
+`image_dds` converts between DDS and the `image` crate's types. `rusty_dds` does
+not use the `image` crate: it takes and gives plain RGBA bytes or floats, which
+`image::RgbaImage::from_raw` accepts.

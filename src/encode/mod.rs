@@ -84,14 +84,19 @@ impl Rdo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EncodeLayout {
+    /// Format to encode to.
     pub content: DecodeContent,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Volume depth; `1` for 2D / array / cubemap.
     pub depth: u32,
+    /// Number of mip levels to make, the full-size one included.
     pub mipmap_levels: u32,
     /// Non-cubemap array length, or `6 * cube_count` when [`Self::is_cubemap`].
     pub array_layers: u32,
+    /// Whether the layers are cubemap faces.
     pub is_cubemap: bool,
     /// BC4/5 search effort. Default [`EncodeQuality::Quality`].
     pub quality: blocks::EncodeQuality,
@@ -101,6 +106,7 @@ pub struct EncodeLayout {
 }
 
 impl EncodeLayout {
+    /// One 2D image: no mip levels, layers or depth.
     pub fn flat_2d(content: DecodeContent, width: u32, height: u32) -> Self {
         Self {
             content,
@@ -115,21 +121,25 @@ impl EncodeLayout {
         }
     }
 
+    /// Make this many mip levels, each averaged from the one above. At least 1.
     pub fn with_mips(mut self, levels: u32) -> Self {
         self.mipmap_levels = levels.max(1);
         self
     }
 
+    /// Encode this many layers, one after another in the source. At least 1.
     pub fn with_array(mut self, layers: u32) -> Self {
         self.array_layers = layers.max(1);
         self
     }
 
+    /// Encode a volume this deep, slice after slice in the source. At least 1.
     pub fn with_depth(mut self, depth: u32) -> Self {
         self.depth = depth.max(1);
         self
     }
 
+    /// Set the search effort. See [`EncodeQuality`].
     pub fn with_quality(mut self, quality: blocks::EncodeQuality) -> Self {
         self.quality = quality;
         self
@@ -141,6 +151,7 @@ impl EncodeLayout {
         self
     }
 
+    /// Treat the layers as cubemap faces, and use six if there are fewer.
     pub fn cubemap(mut self) -> Self {
         self.is_cubemap = true;
         if self.array_layers < 6 {

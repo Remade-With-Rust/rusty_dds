@@ -17,18 +17,13 @@ FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com
 > asset pipelines that need DDS without a C/C++ DirectXTex stack. Container
 > lineage: MIT [ddsfile](https://github.com/PistonDevelopers/ddsfile).
 
-> **Status — 0.8 / pre-1.0. Runtime campaign complete (2026-08); encoder campaign complete (2026-08).**
-> LDR decode/encode matrix green (BC1–BC5 U/S, BC7, RGBA/BGRA ×
-> 2D/mips/array/cube/NPOT/volume). **0.8 closes the last four cases where
-> DirectXTex was faster per core** — all of them BC1 albedo, all of them already
-> higher quality — taking the encode-speed board to **24 ahead / 0 behind** with
-> quality unchanged. It also takes bounds checks to **zero** in the four hottest
-> block functions, and every change in the release is **byte-identical**: no
-> decoded pixel and no encoded payload moves, enforced by a frozen-hash gate.
-> 0.3 added a zero-copy parse ([`DdsView`](#streaming-zero-copy-and-your-threads))
-> and decode into caller memory and caller threads — measured against Microsoft
-> DirectXTex in a streaming simulator. Features: `decode` + `encode` (default on).
-> BC6H: decode + UF16 mode-11 encode shipped (SF16 encode deferred). Catalog: [docs/formats.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/formats.md).
+> **Status: 1.0 release candidate.** The API and the encoded bytes are now a promise:
+> [what 1.x guarantees](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/stability.md). Coming from 0.9 to 0.11, most programs only
+> change the version number: [moving to 1.0](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/migration-1.0.md).
+>
+> Decodes and encodes BC1 to BC7 and ASTC, with mip levels, arrays, cubemaps and volumes.
+> Two limits: BC6H encodes unsigned values only, and the HDR encoder for ASTC is a first
+> version. Every format: [docs/formats.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/formats.md).
 
 ---
 
@@ -347,9 +342,9 @@ ports astcenc, and `oxideav-dds`).
 ## Install
 
 ```toml
-rusty_dds = "0.11"
+rusty_dds = "1.0.0-rc.1"
 # decode-only, zero unsafe (e.g. WASM loaders):
-# rusty_dds = { version = "0.11", default-features = false, features = ["decode"] }
+# rusty_dds = { version = "1.0.0-rc.1", default-features = false, features = ["decode"] }
 ```
 
 | Feature | Default | Provides |
@@ -357,6 +352,7 @@ rusty_dds = "0.11"
 | `decode` | yes | `decode_rgba8`, `decode_rgba_f32` (every format: BC6H, BCn, float / 16-bit / packed uncompressed), `bcdec_rs` |
 | `encode` | yes | `encode_from_rgba8`, `encode_bc6h_uf16`, `EncodeLayout`, `EncodeQuality`, opt-in RDO |
 | `simd` | yes | AVX2 encode and decode kernels — runtime-detected, scalar fallback, **byte-identical output**. Turn it off for a build the compiler proves contains no `unsafe`. |
+| `astc` | yes | The `astc` module: ASTC decode and encode, `.astc`, KTX and KTX2 files, and ASTC inside DDS. |
 | `ktx2-zstd` | **no** | Opens Zstandard-compressed KTX2 files (`astc::ktx::ktx2_inflate`) through `rusty_zstd`. Needs Rust 1.85. |
 | `ktx2-zlib` | **no** | Opens zlib-compressed KTX2 files, same function, through `rusty_zlib`. Needs Rust 1.75. |
 | `__tuning` | **no** | Development only. Re-opens the frozen encoder constants to `RUSTY_DDS_*` environment overrides for campaign sweeps. Never ship with it on — output would stop being a pure function of its inputs. |
@@ -364,14 +360,18 @@ rusty_dds = "0.11"
 Always on: container R/W, zero-copy `DdsView`, `SubresourceId` / `surface()`,
 `decode_content()`, `UploadPlan` / `GpuFormat`.
 
-**Determinism is part of the contract.** A payload is a pure function of
-(source bytes, crate version, `EncodeLayout`) — no environment variable, no CPU
-feature, no thread count changes it. `tests/encode_determinism.rs` freezes that
-as payload hashes across every format, both quality tiers and RDO.
+**The same input gives the same bytes on every machine.** An encoded payload depends only on
+the source pixels, the `EncodeLayout` and the version of `rusty_dds`: not on the CPU, the number
+of cores, the operating system or environment variables. `tests/encode_determinism.rs` checks
+this with fixed hashes on x86-64, ARM64 and WebAssembly. Patch releases never change these bytes;
+see [docs/stability.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/stability.md). (With RDO, versions up to 0.11 did depend on the
+number of cores.)
 
-MSRV: **1.73**, verified by building against that toolchain. Changes: [CHANGELOG.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/CHANGELOG.md). Migrating from `ddsfile`: [docs/migration-ddsfile.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/migration-ddsfile.md).
+Oldest Rust: **1.73**, built in CI on every change. Moving to 1.0: [docs/migration-1.0.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/migration-1.0.md). Changes: [CHANGELOG.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/CHANGELOG.md). Migrating from `ddsfile`: [docs/migration-ddsfile.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/migration-ddsfile.md).
 
 ## Untrusted input
+
+To report a security problem, see [SECURITY.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/SECURITY.md).
 
 `Dds::read` reads to end-of-stream with no cap — correct for a file on disk,
 wrong for bytes off a network or out of a mod archive. For those:
@@ -393,7 +393,7 @@ into a size that would then slice the payload. Two harnesses hold that line:
 `cargo test`) and [`fuzz/`](https://github.com/Remade-With-Rust/rusty_dds/blob/master/fuzz/README.md) (cargo-fuzz, opt-in, excluded from
 the published package so no C toolchain enters the shipped graph). Both drive
 the same `tests/common/driver.rs`. Anything either one finds is pinned in
-`tests/fixtures/regressions/` and replayed forever.
+`tests/fixtures/regressions/` and replayed forever. CI fuzzes every target once a week.
 
 ## Quick start
 
@@ -458,7 +458,7 @@ cargo bench --bench decode_ab
   KTX 2.0 containers, and ASTC inside DDS. Measured numbers are in [ASTC](#astc) below.
 - **GPU plans** — `upload_plan_compressed` / `upload_plan_decoded_rgba8` (Vulkan / wgpu / DXGI
   names; no graphics API dependency).
-- **CLI** — `rusty-dds info|decode|encode|retag` (`ddsinfo` / `retag` kept as shims).
+- **CLI** — `rusty-dds info|decode|encode|retag`.
 - **Measured** — ambientCG corpus boards + Criterion parse/decode A/B.
 
 ### Capability table
@@ -499,7 +499,7 @@ Formats: [docs/formats.md](https://github.com/Remade-With-Rust/rusty_dds/blob/ma
 |---|---|
 | Windows / macOS / Linux (x86-64) | ✅ SSE2 / SSSE3 / AVX2, runtime-detected |
 | aarch64 (Apple silicon, ARM servers) | ✅ builds and passes; NEON block-decode kernels — see the caveat below |
-| Web (WASM) | 🎯 decode-only feature graph (no C deps) |
+| Web (WASM) | ✅ decode and encode, on one thread; the encoder hashes are checked under `wasmtime` |
 
 **aarch64 in 0.9.0, stated precisely.** Before this release the crate did **not
 compile** for aarch64 with default features — five `cfg` attributes were missing,
@@ -531,7 +531,8 @@ MIT — [LICENSE-MIT](https://github.com/Remade-With-Rust/rusty_dds/blob/master/
 [THIRD-PARTY-NOTICES.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/THIRD-PARTY-NOTICES.md).
 
 **MIT, permanently.** 100% of the shipping code path is MIT — every format,
-every optimization, every RDO mode. No paid tier, no feature held back, no
+every optimization, every RDO mode. (Other Remade With Rust crates are MIT OR Apache-2.0; this
+one keeps the license of `ddsfile`, which it grew from.) No paid tier, no feature held back, no
 future relicense, no CLA assigning us your copyright. Fork it, vendor it, ship
 it commercially, owe us nothing. Studios that want a λ calibrated on *their*
 corpus, an SLA, or integration work can buy that as a service — the model, and

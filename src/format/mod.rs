@@ -29,6 +29,7 @@ pub use self::d3d::D3DFormat;
 mod dxgi;
 pub use self::dxgi::DxgiFormat;
 
+/// Memory layout of a pixel format, for [`DxgiFormat`] and [`D3DFormat`] alike.
 pub trait DataFormat {
     /// This gets the number of bytes required to store one row of data
     fn get_pitch(&self, width: u32) -> Option<u32>;

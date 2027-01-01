@@ -181,7 +181,7 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     /// Floats are unclamped; UNORM is `0.0..=1.0`; SNORM is `-1.0..=1.0`.
     /// Missing channels read `0.0` and missing alpha `1.0`, the GPU sampling
     /// convention — use [`DdsBase::decode_rgba_f32_with`] and
-    /// [`SingleChannel::Grey`](crate::SingleChannel::Grey) to expand BC4 and
+    /// [`SingleChannel::Grey`] to expand BC4 and
     /// other one-channel formats to grey. Volumes decode every depth slice,
     /// stacked. sRGB-tagged formats are not linearised.
     pub fn decode_rgba_f32(&self, id: SubresourceId) -> Result<ImageRgbaF32, Error> {
