@@ -2580,6 +2580,9 @@ pub(super) fn channel_spans_sse2(rgba: &[u8], npx: usize) -> [(u8, u8); 4] {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod bc7;
+
 #[cfg(test)]
 mod oracle {
     #[cfg(target_arch = "x86_64")]

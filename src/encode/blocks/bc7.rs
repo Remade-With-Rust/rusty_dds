@@ -887,9 +887,6 @@ pub(super) fn bc7_mode6_seeds_base(ex: Seed, cm: Seed) -> ([Seed; 5], usize) {
 /// so instead they are gated on the error the cheap seeds left behind: a block
 /// the first two already fit well cannot be rescued by a third seed, and a
 /// block they fit badly is exactly where the extras earn their cost.
-// Hot kernel: the indexed loop is the instruction-count-tuned form; not
-// restructured for a style lint.
-#[allow(clippy::needless_range_loop)]
 pub(super) fn bc7_mode6_seeds_extra(
     pixels: &[[u8; 4]; 16],
     ex: Seed,
@@ -900,9 +897,40 @@ pub(super) fn bc7_mode6_seeds_extra(
     if span <= 16 {
         return;
     }
+    // Farthest-pair only on busy blocks (O(16^2)).
+    let far = span > 48;
     #[cfg(test)]
-    probe_counters::SEEDS_EXTRA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        probe_counters::SEEDS_EXTRA.fetch_add(1, Relaxed);
+        probe_counters::FARTHEST_PAIR.fetch_add(u64::from(far), Relaxed);
+    }
     let (mx, mn) = ex;
+    let (mean, pair) = seeds_extra(pixels, far);
+    push_seed(seeds, n, (mx, mean));
+    push_seed(seeds, n, (mean, mn));
+    if let Some(pair) = pair {
+        push_seed(seeds, n, pair);
+    }
+}
+
+/// The block's mean colour (rounded down) and, when `far` is set, the first
+/// pixel pair in scan order at the largest RGBA distance.
+fn seeds_extra(pixels: &[[u8; 4]; 16], far: bool) -> ([u8; 4], Option<Seed>) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        return simd::bc7::seeds_extra_avx2(pixels, far);
+    }
+    seeds_extra_scalar(pixels, far)
+}
+
+/// The scalar arm of [`seeds_extra`], kept OUT of line.
+// Hot kernel: the indexed loop is the instruction-count-tuned form; not
+// restructured for a style lint.
+#[allow(clippy::needless_range_loop)]
+#[cold]
+#[inline(never)]
+pub(super) fn seeds_extra_scalar(pixels: &[[u8; 4]; 16], far: bool) -> ([u8; 4], Option<Seed>) {
     let mut mean = [0u32; 4];
     for p in pixels {
         for c in 0..4 {
@@ -910,32 +938,27 @@ pub(super) fn bc7_mode6_seeds_extra(
         }
     }
     let mean = mean.map(|v| (v / 16) as u8);
-    push_seed(seeds, n, (mx, mean));
-    push_seed(seeds, n, (mean, mn));
-
-    // Farthest-pair only on busy blocks (O(16^2)).
-    if span > 48 {
-        #[cfg(test)]
-        probe_counters::FARTHEST_PAIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut best_d = -1i32;
-        let mut pa = pixels[0];
-        let mut pb = pixels[0];
-        for i in 0..16 {
-            for j in (i + 1)..16 {
-                let mut d = 0i32;
-                for c in 0..4 {
-                    let t = pixels[i][c] as i32 - pixels[j][c] as i32;
-                    d += t * t;
-                }
-                if d > best_d {
-                    best_d = d;
-                    pa = pixels[i];
-                    pb = pixels[j];
-                }
+    if !far {
+        return (mean, None);
+    }
+    let mut best_d = -1i32;
+    let mut pa = pixels[0];
+    let mut pb = pixels[0];
+    for i in 0..16 {
+        for j in (i + 1)..16 {
+            let mut d = 0i32;
+            for c in 0..4 {
+                let t = pixels[i][c] as i32 - pixels[j][c] as i32;
+                d += t * t;
+            }
+            if d > best_d {
+                best_d = d;
+                pa = pixels[i];
+                pb = pixels[j];
             }
         }
-        push_seed(seeds, n, (pa, pb));
     }
+    (mean, Some((pa, pb)))
 }
 
 pub(super) fn channel_minmax_rgba(pixels: &[[u8; 4]; 16]) -> ([u8; 4], [u8; 4]) {
