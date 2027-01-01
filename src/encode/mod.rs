@@ -4,6 +4,8 @@
 //! max-abs for lossy BCn (see `tests/encode_matrix.rs`).
 
 mod bc6h;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod bc6h_simd;
 mod blocks;
 mod harvest;
 mod mips;

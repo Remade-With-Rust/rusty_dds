@@ -100,7 +100,7 @@ fn palette(qw: [i32; 3], qx: [i32; 3]) -> [[i32; 3]; 16] {
 
 /// A block's pixels as half bits, one array per channel. Values are at most
 /// 0x7BFF, so they are non-negative as `i16`.
-type Halves = [[i16; 16]; 3];
+pub(super) type Halves = [[i16; 16]; 3];
 
 /// Fit indices for one palette; returns (indices, SSE in half-bits domain).
 fn fit(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
@@ -314,9 +314,23 @@ fn try_pair(
     (qw, qx, idx, err)
 }
 
-/// Encode one 4x4 block of RGBA f32 (alpha ignored) to a mode-11 BC6H_UF16
-/// block.
-pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
+/// Half bits of a block, and the (max, min) of each channel.
+fn to_halves(pixels: &[[f32; 4]; 16]) -> (Halves, [i32; 3], [i32; 3]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::encode::blocks::simd_avx2() {
+        let mut halves: Halves = [[0; 16]; 3];
+        // SAFETY: guarded by the runtime check above.
+        let (hi, lo) = unsafe { super::bc6h_simd::halves_avx2(pixels, &mut halves) };
+        return (halves, hi, lo);
+    }
+    to_halves_scalar(pixels)
+}
+
+/// Scalar twin and oracle for the AVX2 conversion. Out of line for the same
+/// reason as [`fit_scalar`].
+#[cold]
+#[inline(never)]
+pub(super) fn to_halves_scalar(pixels: &[[f32; 4]; 16]) -> (Halves, [i32; 3], [i32; 3]) {
     let mut halves: Halves = [[0; 16]; 3];
     let mut lo = [i32::MAX; 3];
     let mut hi = [0i32; 3];
@@ -328,6 +342,13 @@ pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
             hi[c] = hi[c].max(h);
         }
     }
+    (halves, hi, lo)
+}
+
+/// Encode one 4x4 block of RGBA f32 (alpha ignored) to a mode-11 BC6H_UF16
+/// block.
+pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
+    let (halves, hi, lo) = to_halves(pixels);
 
     // One colour: both endpoints quantize alike, so all sixteen palette entries
     // are equal, every index is 0, and the refit's determinant is 0.
