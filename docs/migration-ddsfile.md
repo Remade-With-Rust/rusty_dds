@@ -32,7 +32,7 @@ with their fields.
 | Sizes are `u32` | `get_main_texture_size` and `get_array_stride` are `u64` |
 | `DxgiFormat::from_u32` through `num_traits::FromPrimitive` | `DxgiFormat::from_u32`, no import needed |
 | `Error::General`, `Error::Fmt` | not there; `Error` is `#[non_exhaustive]`, so match it with a `_` arm |
-| Mip levels of block formats whose size is not a multiple of four are placed by quartering the level above | placed by their own size, as DirectXTex and GPUs do |
+| Planar video formats (`NV12`, `P010`, ...) have no array stride, and `YUY2`, `Y210` and `Y216` rows of odd width end in half a pixel pair | sizes as DirectXTex computes them |
 
 ## What you gain
 
@@ -42,7 +42,7 @@ with their fields.
 - `decode_rgba8`, `decode_rgba_f32` and `encode_from_rgba8`.
 - `upload_plan_compressed` gives offsets and pitches for Vulkan, wgpu and D3D.
 
-`cargo bench --bench parse_ab` compares the reading speed of the two.
+`tests/vs_ddsfile.rs` compares the two for every format. `cargo bench --bench parse_ab` compares their reading speed.
 
 ## Coming from `image_dds`
 

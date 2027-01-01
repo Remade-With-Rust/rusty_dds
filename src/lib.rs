@@ -706,11 +706,16 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
         Some(size)
     }
 
-    /// Number of array layers as the file states it. For a cubemap with a DX10
-    /// header this is the number of cubes; without one it is 6.
+    /// Number of images in the file, each with its own mip chain: the array
+    /// layers, times six for cubemaps. [`get_data`](Self::get_data) takes an
+    /// index below this.
     pub fn get_num_array_layers(&self) -> u32 {
         if let Some(ref h10) = self.header10 {
-            h10.array_size
+            if h10.misc_flag.contains(MiscFlag::TEXTURECUBE) {
+                h10.array_size.saturating_mul(6)
+            } else {
+                h10.array_size
+            }
         } else if self.header.caps2.contains(Caps2::CUBEMAP) {
             6
         } else {
@@ -740,7 +745,8 @@ impl<D: AsRef<[u8]>> DdsBase<D> {
     }
 
     /// This gets a reference to the data at the given `array_layer` (which should be
-    /// 0 for textures with just one image).
+    /// 0 for textures with just one image). For cubemaps every face is a layer:
+    /// `cube * 6 + face`.
     pub fn get_data(&self, array_layer: u32) -> Result<&[u8], Error> {
         let range = self.get_range(array_layer)?;
         self.data.as_ref().get(range).ok_or(Error::OutOfBounds)

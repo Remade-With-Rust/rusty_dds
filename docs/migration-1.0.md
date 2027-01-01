@@ -15,6 +15,7 @@ this page. What stays the same from here on is in [stability.md](stability.md).
 |---|---|---|
 | `get_main_texture_size() -> Option<u32>` | `Option<u64>` | Textures past 4 GiB now work. Drop the cast, or use `usize::try_from` |
 | `get_array_stride() -> Result<u32, _>` | `Result<u64, _>` | The same |
+| `get_num_array_layers()` of a cubemap with a DX10 header gives the number of cubes | the number of faces, six per cube, as for other cubemaps and in `ddsfile` | For the number of cubes, call `cube_count()` |
 | `ImageRgba8 { width, height, depth, pixels }` | `ImageRgba8::new(width, height, depth, pixels)` | Reading the fields is unchanged |
 | `ImageRgbaF32 { .. }` | `ImageRgbaF32::new(..)` | The same |
 | `match` on `VkAstcKind` | needs a `_` arm | Add one |
@@ -42,6 +43,8 @@ If you cache encoded textures, encode these again.
 
 - Encoding an image of 512 blocks or more (about 96 x 96 pixels) no longer
   panics on WebAssembly and other targets that cannot start threads.
+- `get_data` reaches every face of a cubemap with a DX10 header. Before, it refused
+  all but the first.
 - `Rdo` on BC7 without the `decode` feature is now `Error::UnsupportedFormat`.
   Before, it was ignored without a word.
 - `ImageRgba8::pixel` works on images with more than 2^30 pixels.

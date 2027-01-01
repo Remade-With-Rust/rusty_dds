@@ -11,6 +11,7 @@ Most programs only change the version number. Everything that can break one is i
 ### Breaking
 
 - `get_main_texture_size` and `get_array_stride` return `u64`. Textures past 4 GiB work.
+- `get_num_array_layers` counts the faces of cubemaps with a DX10 header, so `get_data` reaches all of them.
 - `ImageRgba8`, `ImageRgbaF32` and `VkAstcKind` are `#[non_exhaustive]`; the images have a `new`.
 - `num_traits` no longer shows in the API: `DxgiFormat`, `AlphaMode` and `D3D10ResourceDimension` have
   their own `from_u32`.

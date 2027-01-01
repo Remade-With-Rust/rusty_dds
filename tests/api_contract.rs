@@ -138,3 +138,66 @@ fn impossible_sizes_are_errors() {
     };
     assert!(Dds::new_dxgi(huge).is_err());
 }
+
+/// `cargo-semver-checks` does not see a changed argument or return type. These
+/// lines do not compile after one.
+#[test]
+fn signatures_hold() {
+    let _: fn(&'static [u8]) -> Result<Dds, Error> = Dds::read;
+    let _: fn(&'static [u8], usize) -> Result<Dds, Error> = Dds::read_limited;
+    let _: fn(&'static [u8]) -> Result<DdsView<'static>, Error> = DdsView::parse;
+    let _: fn(&Dds, &mut Vec<u8>) -> Result<(), Error> = Dds::write;
+    let _: fn(&Dds) -> Option<DxgiFormat> = Dds::get_dxgi_format;
+    let _: fn(&Dds) -> Option<D3DFormat> = Dds::get_d3d_format;
+    let _: fn(&Dds) -> u32 = Dds::get_width;
+    let _: fn(&Dds) -> u32 = Dds::get_height;
+    let _: fn(&Dds) -> u32 = Dds::get_depth;
+    let _: fn(&Dds) -> Option<u32> = Dds::get_bits_per_pixel;
+    let _: fn(&Dds) -> Option<u32> = Dds::get_pitch;
+    let _: fn(&Dds) -> Option<u64> = Dds::get_main_texture_size;
+    let _: fn(&Dds) -> Result<u64, Error> = Dds::get_array_stride;
+    let _: fn(&Dds) -> u32 = Dds::get_num_array_layers;
+    let _: fn(&Dds) -> u32 = Dds::get_num_mipmap_levels;
+    let _: fn(&Dds, SubresourceId) -> Result<std::ops::Range<usize>, Error> =
+        Dds::subresource_range;
+    let _: fn(&Dds, SubresourceId) -> Result<UploadPlan, Error> = Dds::upload_plan_compressed;
+    let _: fn(u32, u32, u32) -> SubresourceId = SubresourceId::new;
+    #[cfg(feature = "decode")]
+    {
+        let _: fn(&Dds, SubresourceId) -> Result<ImageRgba8, Error> = Dds::decode_rgba8;
+        let _: fn(&Dds, SubresourceId) -> Result<ImageRgbaF32, Error> = Dds::decode_rgba_f32;
+    }
+    #[cfg(feature = "encode")]
+    {
+        let _: fn(&[u8], EncodeLayout) -> Result<Dds, Error> = Dds::encode_from_rgba8;
+        let _: fn(DecodeContent, u32, u32) -> EncodeLayout = EncodeLayout::flat_2d;
+        let _: fn(EncodeLayout, Rdo) -> EncodeLayout = EncodeLayout::with_rdo;
+    }
+}
+
+/// Every face of a cubemap is reachable, and is the same bytes by both routes.
+#[test]
+fn get_data_reaches_every_cube_face() {
+    let mut dds = Dds::new_dxgi(NewDxgiParams {
+        height: 8,
+        width: 8,
+        depth: None,
+        format: DxgiFormat::BC1_UNorm,
+        mipmap_levels: None,
+        array_layers: Some(12),
+        caps2: None,
+        is_cubemap: true,
+        resource_dimension: D3D10ResourceDimension::Texture2D,
+        alpha_mode: AlphaMode::Straight,
+    })
+    .unwrap();
+    for (i, b) in dds.data.iter_mut().enumerate() {
+        *b = (i * 7 + i / 32) as u8;
+    }
+    assert_eq!((dds.cube_count(), dds.get_num_array_layers()), (2, 12));
+    for layer in 0..12 {
+        let id = SubresourceId::new(0, layer / 6, layer % 6);
+        assert_eq!(dds.get_data(layer).unwrap(), dds.surface(id).unwrap().data);
+    }
+    assert!(dds.get_data(12).is_err());
+}
