@@ -3,6 +3,81 @@
 All notable changes to `rusty_dds`. Dates are release dates; every performance
 figure is reproducible from the repo with the command given beside it.
 
+## [0.11.7](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.6...v0.11.7) - 2027-01-01
+
+### Performance
+
+Byte-identical output throughout. Against 0.11.6 on one core of an i7-14650HX
+(`cargo run --release --manifest-path bench/paired/Cargo.toml`):
+
+- Encode: BC1, BC3 and BC7 1.8-2.0x, BC4 and BC5 1.6x, BC6H 3.7x; with RDO, BC1 1.1x and BC7 1.2x.
+- Decode to RGBA8: BC1 2.7x, BC2 2.3x, BC3 1.8x, BC7 5.2x; BC4 and BC5 unchanged.
+- Decode to float: BC1, BC2 and BC3 1.4x, BC4 3.1x, BC5 3.7x, BC7 3.2x.
+- These gains need AVX2, chosen at run time. Other CPUs and builds without `simd` use the scalar code.
+
+### Changed
+
+- `rusty_zstd` 0.5.11 (feature `ktx2-zstd`): Zstandard-compressed KTX2 files open 1.2-1.5x as fast.
+
+### Other
+
+- performance of 0.11.7 against 0.11.6
+- paired benchmark of this checkout against a published release
+- move every dependency to its newest release
+- *(bc7-m1)* fit one-colour subsets straight from the 6-bit quantizer
+- *(bc7-m1)* close all eight shapes from one exact gate kernel
+- *(bc6h)* pack a block in closed form from the registers
+- *(bc6h)* compare the refit with the fitted pair once
+- *(bc1)* keep the lattice climb's round count a constant
+- *(bc7-m1)* keep the scalar fit out of the mode-1 entry
+- clear clippy findings in the new kernels and tests
+- *(decode)* UNORM, SNORM and packed formats to f32 in AVX2 runs
+- *(decode)* float formats to f32 through F16C and AVX2 runs
+- *(decode)* BC4/BC5 to f32 in one AVX2 surface kernel
+- *(decode)* run BC1/2/3 edge blocks through the surface kernels
+- *(decode)* unpack BC3 alpha once per block
+- *(decode)* build the BC1/2/3 colour palette in registers
+- *(decode)* BC7 dual-index modes 4 and 5 as AVX2 kernels
+- *(decode)* BC7 partitioned modes 0, 1, 2, 3, 7 as AVX2 kernels
+- *(decode)* BC7 mode 6 whole-block AVX2 kernel
+- *(decode)* keep every BC7 mode 6 block on the fast path
+- *(alpha)* solve the alpha least-squares endpoints in one kernel
+- *(alpha)* score endpoint candidates in batches inside one kernel
+- *(alpha)* stop scoring alpha blocks whose answer is already known
+- *(bc1)* do not refit a least-squares pair equal to the incumbent
+- *(bc1)* solve the least-squares endpoints in one kernel from a weight table
+- *(bc1)* climb the 565 lattice in one kernel that shares work between candidates
+- *(bc7)* reject a losing alpha half from its seed error
+- *(bc7)* score two alpha endpoint pairs per register
+- *(bc7)* fuse the mode 4 and 5 alpha half into one kernel
+- *(bc7)* run the mode 4 and 5 colour search in one kernel
+- *(bc7)* solve the mode 4 and 5 colour refit from integer sums
+- *(bc7)* skip mode 4 and 5 colour fits that cannot win
+- *(bc7)* pack a mode 4 or 5 block only when it wins
+- *(bc7)* solve the mode-6 refit from integer sums in one kernel
+- *(bc7)* skip a farthest pair that is a seed with its ends swapped
+- *(bc7)* AVX2 kernel for the extra mode-6 seeds
+- *(bc7)* ask for the extra mode-6 seeds once
+- *(bc7-m1)* find both subsets' seed endpoints inside the fit kernel
+- *(bc7-m1)* integer least-squares refit inside the fit kernel
+- *(bc7-m1)* AVX2 palette build and index fit for both subsets at once
+- *(bc7-m1)* score all shortlisted shapes in one AVX2 kernel
+- *(bc7-m1)* pack only the winning shape, without the field writer
+- *(bc7-m1)* constant member lists for the shortlisted shapes
+- *(bc7-m1)* closed form for the 6-bit p-bit quantizer
+- *(bc6h)* unquantize endpoints from the quantizer's own masks
+- *(bc6h)* quantize all six endpoints in one register
+- *(bc6h)* run the whole slice inside one AVX2 function
+- *(bc6h)* solve the endpoint refit from integer sums
+- *(bc6h)* fit indices on 16-bit lanes
+- *(bc6h)* build the palette in an AVX2 kernel
+- *(bc6h)* convert a block to half bits and extremes in one AVX2 kernel
+- *(bc6h)* keep the block's pixels planar instead of transposing per fit
+- *(bc6h)* gather whole blocks by rows
+- *(bc6h)* quantize endpoints by closed form
+- *(bc6h)* skip the second fit when the refit keeps the endpoint pair
+- *(bc6h)* pack one-colour blocks without a palette, fit or refit
+
 ## [0.11.6](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.5...v0.11.6) - 2026-11-25
 
 ### Fixed
