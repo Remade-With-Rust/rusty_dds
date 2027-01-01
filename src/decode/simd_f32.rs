@@ -5,7 +5,9 @@
 //! the tests compare against. Nothing here uses FMA: a fused multiply-add
 //! rounds once where the scalar code rounds twice.
 
-use super::simd::has_avx2;
+use super::bc6h::half_to_f32;
+use super::float::PlainFormat;
+use super::simd::{has_avx2, has_f16c};
 use core::arch::x86_64::*;
 
 /// `(0, 1)` per 64-bit lane: what blue and alpha read as when a format stores
@@ -258,6 +260,228 @@ pub(super) fn bc45(
     true
 }
 
+// ---- uncompressed rows ----------------------------------------------------
+
+/// How the stored values of a [`dense`] run become `f32`.
+const HALF: u8 = 0;
+const FLOAT: u8 = 1;
+
+const fn value_bytes(kind: u8) -> usize {
+    match kind {
+        HALF => 2,
+        _ => 4,
+    }
+}
+
+/// Eight consecutive stored values.
+///
+/// # Safety
+///
+/// AVX2 and F16C, and `p` readable for eight values.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn load8<const KIND: u8>(p: *const u8) -> __m256 {
+    match KIND {
+        HALF => _mm256_cvtph_ps(_mm_loadu_si128(p.cast())),
+        _ => _mm256_loadu_ps(p.cast()),
+    }
+}
+
+/// `vcvtph2ps` sets the quiet bit of a signalling NaN and
+/// [`half_to_f32`] keeps the stored bits; on every other input they agree. So
+/// a group that holds any NaN is redone here.
+#[cold]
+#[inline(never)]
+fn halves_exact(h: &[u16; 16]) -> [f32; 16] {
+    h.map(half_to_f32)
+}
+
+/// Is any of the sixteen lanes a NaN?
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn any_nan(a: __m256, b: __m256) -> bool {
+    let u = _mm256_cmp_ps::<_CMP_UNORD_Q>(a, b);
+    _mm256_testz_ps(u, u) == 0
+}
+
+/// Sixteen stored values to `16 / CH` RGBA pixels.
+///
+/// # Safety
+///
+/// AVX2 and F16C, `p` readable for sixteen values, `d` writable for `16 / CH`
+/// pixels.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dense_group<const KIND: u8, const CH: usize, const GREY: bool>(
+    p: *const u8,
+    d: *mut f32,
+) {
+    let mut a = load8::<KIND>(p);
+    let mut b = load8::<KIND>(p.add(8 * value_bytes(KIND)));
+    if KIND == HALF && any_nan(a, b) {
+        let v = halves_exact(&p.cast::<[u16; 16]>().read_unaligned());
+        a = _mm256_loadu_ps(v.as_ptr());
+        b = _mm256_loadu_ps(v.as_ptr().add(8));
+    }
+    match CH {
+        1 => {
+            let order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+            let a = _mm256_permutevar8x32_ps(a, order);
+            let b = _mm256_permutevar8x32_ps(b, order);
+            if GREY {
+                store_grey(a, d, d.add(16));
+                store_grey(b, d.add(32), d.add(48));
+            } else {
+                store_rg(a, _mm256_setzero_ps(), d, d.add(16));
+                store_rg(b, _mm256_setzero_ps(), d.add(32), d.add(48));
+            }
+        }
+        2 => {
+            let ba = _mm256_castps_pd(blue_alpha());
+            // Pairs 0, 2 | 1, 3, so the in-lane unpacks emit neighbours.
+            let a = _mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(a));
+            let b = _mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(b));
+            _mm256_storeu_ps(d, _mm256_castpd_ps(_mm256_unpacklo_pd(a, ba)));
+            _mm256_storeu_ps(d.add(8), _mm256_castpd_ps(_mm256_unpackhi_pd(a, ba)));
+            _mm256_storeu_ps(d.add(16), _mm256_castpd_ps(_mm256_unpacklo_pd(b, ba)));
+            _mm256_storeu_ps(d.add(24), _mm256_castpd_ps(_mm256_unpackhi_pd(b, ba)));
+        }
+        _ => {
+            _mm256_storeu_ps(d, a);
+            _mm256_storeu_ps(d.add(8), b);
+        }
+    }
+}
+
+/// `n` pixels of `CH` stored values each. The last group may overlap the one
+/// before it: a pixel depends only on its own source bytes, so writing it twice
+/// writes the same value.
+///
+/// # Safety
+///
+/// AVX2 and F16C, `n >= 16 / CH`, `src` and `dst` valid for `n` pixels.
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dense<const KIND: u8, const CH: usize, const GREY: bool>(
+    src: *const u8,
+    n: usize,
+    dst: *mut f32,
+) {
+    let step = 16 / CH;
+    let bpp = CH * value_bytes(KIND);
+    let mut i = 0;
+    while i < n {
+        i = i.min(n - step);
+        dense_group::<KIND, CH, GREY>(src.add(i * bpp), dst.add(i * 4));
+        i += step;
+    }
+}
+
+/// R32G32B32 to RGBA, two pixels at a time; returns how many were written. The
+/// second load reads four bytes past its pixel, so the run stops one short.
+///
+/// # Safety
+///
+/// AVX2, `src` and `dst` valid for `n` pixels.
+#[target_feature(enable = "avx2")]
+unsafe fn rgb32f(src: *const u8, n: usize, dst: *mut f32) -> usize {
+    let one = _mm256_set1_ps(1.0);
+    let mut i = 0;
+    while i + 3 <= n {
+        let p = src.add(i * 12).cast::<f32>();
+        let v = _mm256_castps128_ps256(_mm_loadu_ps(p));
+        let v = _mm256_insertf128_ps::<1>(v, _mm_loadu_ps(p.add(3)));
+        _mm256_storeu_ps(dst.add(i * 4), _mm256_blend_ps::<0x88>(v, one));
+        i += 2;
+    }
+    i
+}
+
+/// R11G11B10F, four pixels at a time, overlapping at the end like [`dense`].
+///
+/// A small float is a half with its mantissa left-aligned and no sign. Each
+/// channel gets a 16-bit lane holding the two bytes it spans; the multiply moves
+/// its top bit to bit 15 and the shift to bit 14, and the mask drops what came
+/// along from the channel below.
+///
+/// # Safety
+///
+/// AVX2 and F16C, `n >= 4`, `src` and `dst` valid for `n` pixels.
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn rg11b10f(src: *const u8, n: usize, dst: *mut f32) {
+    let sel = _mm256_setr_epi8(
+        0, 1, 1, 2, 2, 3, -1, -1, 4, 5, 5, 6, 6, 7, -1, -1, //
+        8, 9, 9, 10, 10, 11, -1, -1, 12, 13, 13, 14, 14, 15, -1, -1,
+    );
+    // Per pixel, lowest lane first: red, green, blue, alpha.
+    let mul = _mm256_set1_epi64x(0x0000_0001_0004_0020);
+    let mask = _mm256_set1_epi64x(0x0000_7fe0_7ff0_7ff0);
+    let alpha = _mm256_set1_epi64x(0x3c00_0000_0000_0000);
+    let mut i = 0;
+    while i < n {
+        i = i.min(n - 4);
+        let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(src.add(i * 4).cast()));
+        let v = _mm256_mullo_epi16(_mm256_shuffle_epi8(v, sel), mul);
+        let v = _mm256_and_si256(_mm256_srli_epi16::<1>(v), mask);
+        let v = _mm256_or_si256(v, alpha);
+        let mut a = _mm256_cvtph_ps(_mm256_castsi256_si128(v));
+        let mut b = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v));
+        if any_nan(a, b) {
+            let mut h = [0u16; 16];
+            _mm256_storeu_si256(h.as_mut_ptr().cast(), v);
+            let v = halves_exact(&h);
+            a = _mm256_loadu_ps(v.as_ptr());
+            b = _mm256_loadu_ps(v.as_ptr().add(8));
+        }
+        let d = dst.add(i * 4);
+        _mm256_storeu_ps(d, a);
+        _mm256_storeu_ps(d.add(8), b);
+        i += 4;
+    }
+}
+
+/// Convert the leading pixels of a run and return how many were written; the
+/// caller's scalar loop takes the rest. Zero when the CPU lacks AVX2 or F16C,
+/// the run is shorter than one group, or the format has no kernel.
+pub(super) fn convert_row(fmt: PlainFormat, src: &[u8], dst: &mut [f32], grey: bool) -> usize {
+    use PlainFormat as P;
+    let n = dst.len() / 4;
+    assert!(src.len() >= n * fmt.bytes_per_pixel());
+    if !(has_avx2() && has_f16c()) {
+        return 0;
+    }
+    let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
+    macro_rules! dense {
+        ($kind:ident, 1) => {
+            match n {
+                0..=15 => return 0,
+                _ if grey => dense::<$kind, 1, true>(s, n, d),
+                _ => dense::<$kind, 1, false>(s, n, d),
+            }
+        };
+        ($kind:ident, $ch:literal) => {
+            match n {
+                _ if n < 16 / $ch => return 0,
+                _ => dense::<$kind, $ch, false>(s, n, d),
+            }
+        };
+    }
+    // SAFETY: AVX2 and F16C were just checked, `s` and `d` are valid for `n`
+    // pixels (asserted above), and each arm checks its kernel's least `n`.
+    unsafe {
+        match fmt {
+            P::Rgba16F => dense!(HALF, 4),
+            P::Rg16F => dense!(HALF, 2),
+            P::R16F => dense!(HALF, 1),
+            P::Rg32F => dense!(FLOAT, 2),
+            P::R32F => dense!(FLOAT, 1),
+            P::Rgb32F => return rgb32f(s, n, d),
+            P::Rg11B10F if n >= 4 => rg11b10f(s, n, d),
+            _ => return 0,
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::float;
@@ -333,6 +557,89 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Kernel plus scalar tail against the scalar alone, whatever the format.
+    fn check_row(fmt: PlainFormat, src: &[u8], n: usize) {
+        for grey in [false, true] {
+            let mut want = vec![-9f32; n * 4];
+            let mut got = want.clone();
+            float::convert_row_scalar(fmt, src, &mut want, grey);
+            float::convert_row(fmt, src, &mut got, grey);
+            assert!(
+                bits(&want) == bits(&got),
+                "{fmt:?} n={n} grey={grey}: first differing float {:?}",
+                bits(&want)
+                    .iter()
+                    .zip(&bits(&got))
+                    .position(|(a, b)| a != b)
+            );
+        }
+    }
+
+    /// Every run length around the group sizes, from an odd source address.
+    fn check_lengths(fmt: PlainFormat, rng: &mut Rng) {
+        for n in 0..=70usize {
+            let b = rng.bytes(n * fmt.bytes_per_pixel() + 1);
+            check_row(fmt, &b[1..], n);
+        }
+    }
+
+    /// Every half, signalling NaNs included, in every channel position.
+    #[test]
+    fn half_rows_match_scalar_for_every_bit_pattern() {
+        let all: Vec<u8> = (0..=u16::MAX).flat_map(|h| h.to_le_bytes()).collect();
+        check_row(PlainFormat::R16F, &all, 65536);
+        check_row(PlainFormat::Rg16F, &all, 32768);
+        check_row(PlainFormat::Rgba16F, &all, 16384);
+        // One NaN among ordinary values, at each place of a group.
+        for h in [0x7c01u16, 0xfc01, 0x7dff, 0x7e00, 0xffff, 0x7c00] {
+            for at in 0..16 {
+                let mut v = [0x3c00u16; 16];
+                v[at] = h;
+                let b: Vec<u8> = v.iter().flat_map(|h| h.to_le_bytes()).collect();
+                check_row(PlainFormat::R16F, &b, 16);
+                check_row(PlainFormat::Rg16F, &b, 8);
+                check_row(PlainFormat::Rgba16F, &b, 4);
+            }
+        }
+    }
+
+    /// Every 11- and 10-bit float against changing neighbours.
+    #[test]
+    fn rg11b10f_matches_scalar_for_every_channel_value() {
+        let mut rng = Rng(11);
+        let mut b = Vec::new();
+        for x in 0..2048u32 {
+            for other in [0u32, 0xffff_ffff, rng.next() as u32] {
+                for v in [
+                    (other & !0x7ff) | x,
+                    (other & !(0x7ff << 11)) | (x << 11),
+                    (other & 0x003f_ffff) | (x << 22),
+                ] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        check_row(PlainFormat::Rg11B10F, &b, b.len() / 4);
+    }
+
+    #[test]
+    fn float_rows_match_scalar_at_every_length() {
+        use PlainFormat as P;
+        let mut rng = Rng(3);
+        for fmt in [
+            P::Rgba32F,
+            P::Rgb32F,
+            P::Rg32F,
+            P::R32F,
+            P::Rgba16F,
+            P::Rg16F,
+            P::R16F,
+            P::Rg11B10F,
+        ] {
+            check_lengths(fmt, &mut rng);
         }
     }
 }

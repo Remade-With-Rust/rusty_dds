@@ -395,6 +395,19 @@ fn words16(src: &[u8]) -> impl Iterator<Item = u16> + '_ {
 /// Convert `dst.len() / 4` consecutive pixels (any number of whole rows).
 /// `src` holds at least that many pixels' bytes.
 pub(crate) fn convert_row(fmt: PlainFormat, src: &[u8], dst: &mut [f32], grey: bool) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let (src, dst) = {
+        let done = super::simd_f32::convert_row(fmt, src, dst, grey);
+        if done * 4 == dst.len() {
+            return;
+        }
+        (&src[done * fmt.bytes_per_pixel()..], &mut dst[done * 4..])
+    };
+    convert_row_scalar(fmt, src, dst, grey);
+}
+
+/// The portable form of [`convert_row`], and the oracle for its AVX2 twins.
+pub(super) fn convert_row_scalar(fmt: PlainFormat, src: &[u8], dst: &mut [f32], grey: bool) {
     use PlainFormat as P;
     let n = dst.len() / 4;
     let src = &src[..n * fmt.bytes_per_pixel()];
