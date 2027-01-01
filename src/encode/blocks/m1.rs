@@ -185,7 +185,13 @@ fn fit_open_shapes(
         if bounds[k] as i64 * 2 >= best_err {
             continue;
         }
-        if let Some(fit) = fit_shape(pixels, k, best_err) {
+        // The bound is zero exactly when both subsets have one colour each.
+        let fit = if bounds[k] == 0 {
+            fit_flat(pixels, k, best_err)
+        } else {
+            fit_shape(pixels, k, best_err)
+        };
+        if let Some(fit) = fit {
             if fit.err < best_err {
                 best_err = fit.err;
                 best = Some(fit);
@@ -251,6 +257,56 @@ pub(super) fn shape_bounds_scalar(pixels: &[[u8; 4]; 16], err_limit: i64) -> ([i
         open |= ((bounds[k] as i64 * 2 < err_limit) as u32) << k;
     }
     (bounds, open)
+}
+
+/// Squared error of a channel value after `quantize6p` and `unquant6p`, with
+/// p-bit 0 in the low half and p-bit 1 in the high half.
+static FLAT_ERR: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut v = 0;
+    while v < 256 {
+        let mut p = 0;
+        while p < 2 {
+            let r = unquant6p_chan(quantize6p_chan(v as u8, p), p);
+            let d = r.abs_diff(v as u8) as u32;
+            t[v] |= (d * d) << (16 * p as u32);
+            p += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
+/// [`fit_partition`] for a shape whose subsets have one colour each. Both seeds
+/// are that colour, so the palette is its quantized value in all eight places:
+/// every index is 0, the refit is degenerate, and only the p-bit is open.
+fn fit_flat(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
+    let n = MEMBERS[k & 7].n;
+    // Pixel 0 is always in subset 0 and the last one in subset 1.
+    let colors = [0, ANCHOR1].map(|i| [pixels[i][0], pixels[i][1], pixels[i][2]]);
+    let mut err = 0i64;
+    let mut pbits = [0u8; 2];
+    for s in 0..2 {
+        let [r, g, b] = colors[s].map(|v| FLAT_ERR[v as usize]);
+        let e = r + g + b;
+        let (e0, e1) = (e & 0xFFFF, e >> 16);
+        pbits[s] = (e1 < e0) as u8;
+        err += e0.min(e1) as i64 * n[s] as i64;
+    }
+    if err >= err_limit {
+        return None;
+    }
+    let end = |s: usize| {
+        let [r, g, b] = unquant6p(quantize6p(colors[s], pbits[s]), pbits[s]);
+        [r, g, b, 0]
+    };
+    let (e0, e1) = (end(0), end(1));
+    Some(Fit {
+        k,
+        ends: [e0, e0, e1, e1],
+        idx: [0; 16],
+        err,
+    })
 }
 
 /// Fit both subsets of shape `k`; `None` unless the error is under `err_limit`.
@@ -444,15 +500,17 @@ fn ls_endpoints(
 /// `(t + 1) >> 2` below 128 and `t >> 2` from there on. The result is always in
 /// `0..=63`; the 512 cases are checked against the candidate search in tests.
 fn quantize6p(c: [u8; 3], p: u8) -> [u8; 3] {
-    let q = |v: u8| {
-        let t = (v as u32).saturating_sub(2 * p as u32);
-        ((t + 1 - (t >> 7)) >> 2) as u8
-    };
-    [q(c[0]), q(c[1]), q(c[2])]
+    c.map(|v| quantize6p_chan(v, p))
 }
 
 #[inline]
-fn unquant6p_chan(q: u8, p: u8) -> u8 {
+const fn quantize6p_chan(v: u8, p: u8) -> u8 {
+    let t = (v as u32).saturating_sub(2 * p as u32);
+    ((t + 1 - (t >> 7)) >> 2) as u8
+}
+
+#[inline]
+const fn unquant6p_chan(q: u8, p: u8) -> u8 {
     let v7 = (q << 1) | p;
     (v7 << 1) | (v7 >> 6)
 }
@@ -539,6 +597,40 @@ mod tests {
             for v in 0..=255u8 {
                 let c = [v, 255 - v, v ^ 0x55];
                 assert_eq!(quantize6p(c, p), quantize6p_search(c, p), "v {v} p {p}");
+            }
+        }
+    }
+
+    /// [`fit_flat`] against the full fit, with every channel value in both
+    /// subsets, every shape and limits around the result.
+    #[test]
+    fn fit_flat_matches_full_fit() {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        for case in 0..40_000usize {
+            let r = next().to_le_bytes();
+            let (k, v) = (case % 8, (case / 8) as u8);
+            let (a, b) = match case % 3 {
+                0 => ([v, r[0], r[1]], [r[2], v, r[3]]),
+                1 => ([r[0], r[1], v], [v, r[2], r[3]]),
+                _ => ([v; 3], [r[0], r[1], v]),
+            };
+            let m = &MEMBERS[k];
+            let mut px = [[0u8; 4]; 16];
+            for (i, p) in px.iter_mut().enumerate() {
+                let c = if m.idx[1][..m.n[1]].contains(&i) {
+                    b
+                } else {
+                    a
+                };
+                *p = [c[0], c[1], c[2], r[4].wrapping_mul(i as u8)];
+            }
+            assert_eq!(shape_bounds_scalar(&px, i64::MAX).0[k], 0);
+            let full = fit_partition(&px, k, i64::MAX);
+            assert_eq!(fit_flat(&px, k, i64::MAX), full, "{px:?} shape {k}");
+            let e = full.map_or(0, |f| f.err);
+            for limit in [0, e - 1, e, e + 1, 2 * e] {
+                let slow = fit_partition(&px, k, limit);
+                assert_eq!(fit_flat(&px, k, limit), slow, "{px:?} limit {limit}");
             }
         }
     }
