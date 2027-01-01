@@ -136,7 +136,7 @@ fn fit(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
 /// does run.
 #[cold]
 #[inline(never)]
-fn fit_scalar(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
+pub(super) fn fit_scalar(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
     let mut idx = [0u8; 16];
     let mut err = 0i64;
     for (i, best) in idx.iter_mut().enumerate() {
@@ -355,32 +355,47 @@ fn round_clamp_bc6h(x: f64) -> i32 {
 
 /// LS endpoints from current indices (half-bits domain, W4 weights).
 fn ls_endpoints(halves: &Halves, indices: &[u8; 16]) -> Option<([i32; 3], [i32; 3])> {
-    let mut a00 = 0f64;
-    let mut a01 = 0f64;
-    let mut a11 = 0f64;
-    let mut b0 = [0f64; 3];
-    let mut b1 = [0f64; 3];
-    for (i, &ix) in indices.iter().enumerate() {
-        let w = W4[ix as usize] as f64 / 64.0;
-        let u = 1.0 - w;
-        a00 += u * u;
-        a01 += u * w;
-        a11 += w * w;
-        for c in 0..3 {
-            let x = halves[c][i] as f64;
-            b0[c] += u * x;
-            b1[c] += w * x;
-        }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::encode::blocks::simd_avx2() {
+        // SAFETY: guarded by the runtime check above.
+        return unsafe { super::bc6h_simd::solve_avx2(halves, indices) };
     }
-    let det = a00 * a11 - a01 * a01;
-    if det.abs() < 1e-6 {
-        return None;
+    ls_endpoints_scalar(halves, indices)
+}
+
+/// Scalar twin and oracle for the AVX2 solve. Out of line for the same reason
+/// as [`fit_scalar`].
+///
+/// With `w` in 64ths the normal equations reduce to integer sums over the
+/// pixels: `e0 = (sww*sx - sw*swx) / d` and `e1 = e0 + 64*(16*swx - sw*sx) / d`
+/// with `d = 16*sww - sw*sw`. Every numerator is an integer below 2^43, so only
+/// the division rounds, and it rounds the same quotient as the textbook form in
+/// `f64` (kept as the test reference), whose terms are these times a power of
+/// two.
+#[cold]
+#[inline(never)]
+pub(super) fn ls_endpoints_scalar(
+    halves: &Halves,
+    indices: &[u8; 16],
+) -> Option<([i32; 3], [i32; 3])> {
+    let w = indices.map(|i| W4[i as usize]);
+    let sw: i32 = w.iter().sum();
+    let sww: i32 = w.iter().map(|w| w * w).sum();
+    let det = 16 * sww - sw * sw;
+    if det == 0 {
+        return None; // every pixel has the same weight
     }
+    let (sw, sww, det) = (sw as f64, sww as f64, det as f64);
     let mut e0 = [0i32; 3];
     let mut e1 = [0i32; 3];
-    for c in 0..3 {
-        e0[c] = round_clamp_bc6h((a11 * b0[c] - a01 * b1[c]) / det);
-        e1[c] = round_clamp_bc6h((a00 * b1[c] - a01 * b0[c]) / det);
+    for (c, px) in halves.iter().enumerate() {
+        let sx: i32 = px.iter().map(|&x| x as i32).sum();
+        let swx: i32 = px.iter().zip(&w).map(|(&x, w)| x as i32 * w).sum();
+        let (sx, swx) = (sx as f64, swx as f64);
+        let n0 = sww * sx - sw * swx;
+        let n1 = n0 + 64.0 * (16.0 * swx - sw * sx);
+        e0[c] = round_clamp_bc6h(n0 / det);
+        e1[c] = round_clamp_bc6h(n1 / det);
     }
     Some((e0, e1))
 }
@@ -559,10 +574,10 @@ mod round_oracle {
 /// kernel above: candidate search per endpoint, f64 least squares, two full
 /// scalar fits, no early outs.
 #[cfg(test)]
-mod reference {
+pub(super) mod reference {
     use super::{f32_to_half_uf16, half_from_interp, round_clamp_bc6h, unquantize10, Bits, W4};
 
-    pub(super) type Pixels = [[i32; 3]; 16];
+    pub(in crate::encode) type Pixels = [[i32; 3]; 16];
 
     pub(super) fn quantize(target_half: i32) -> i32 {
         let est = target_half / 31;
@@ -623,7 +638,7 @@ mod reference {
         (qw, qx, idx, err)
     }
 
-    pub(super) fn ls_endpoints(
+    pub(in crate::encode) fn ls_endpoints(
         halves: &Pixels,
         indices: &[u8; 16],
     ) -> Option<([i32; 3], [i32; 3])> {

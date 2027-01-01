@@ -275,6 +275,92 @@ pub(super) unsafe fn fit_avx2(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) 
     (out, err)
 }
 
+/// Least-squares endpoints for pixels and their 16-bit index lanes, as eight
+/// `u16` lanes `[e0 r, g, b, _, e1 r, g, b, _]`; `None` when every pixel has
+/// the same weight.
+///
+/// # Exactness (against `ls_endpoints_scalar`)
+///
+/// The sums are the same integers, and every numerator stays below 2^43, so
+/// the f64 arithmetic up to the division is exact. The scalar rounds `n / d`
+/// half up; this truncates `(n + d / 2) / d`. They agree because both
+/// quotients are multiples of `1 / (2 * d)` with `d` below 2^20, far coarser
+/// than the division's rounding error, and the clamp bounds are integers.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn solve_lanes(px: [__m256i; 3], idx: __m256i) -> Option<__m128i> {
+    let w4 = _mm256_setr_epi8(
+        0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64, //
+        0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64,
+    );
+    let one = _mm256_set1_epi16(1);
+    // The zero high byte of each lane looks up weight 0.
+    let w = _mm256_shuffle_epi8(w4, idx);
+    let total = |a: __m256i, b: __m256i, c: __m256i, d: __m256i| {
+        let s = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+        _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1))
+    };
+    // [sum w*r, w*g, w*b, w] and [sum r, g, b, w*w].
+    let wx = total(
+        _mm256_madd_epi16(w, px[0]),
+        _mm256_madd_epi16(w, px[1]),
+        _mm256_madd_epi16(w, px[2]),
+        _mm256_madd_epi16(w, one),
+    );
+    let sx = total(
+        _mm256_madd_epi16(px[0], one),
+        _mm256_madd_epi16(px[1], one),
+        _mm256_madd_epi16(px[2], one),
+        _mm256_madd_epi16(w, w),
+    );
+    let (sw, sww) = (_mm_extract_epi32(wx, 3), _mm_extract_epi32(sx, 3));
+    let det = 16 * sww - sw * sw;
+    if det == 0 {
+        return None;
+    }
+    let d = _mm256_set1_pd(det as f64);
+    let half = _mm256_set1_pd(det as f64 * 0.5);
+    let wx = _mm256_cvtepi32_pd(wx);
+    let sx = _mm256_cvtepi32_pd(sx);
+    let sw = _mm256_permute4x64_pd(wx, 0xFF);
+    let sww = _mm256_permute4x64_pd(sx, 0xFF);
+    let n0 = _mm256_sub_pd(_mm256_mul_pd(sww, sx), _mm256_mul_pd(sw, wx));
+    let n0 = _mm256_add_pd(n0, half);
+    let step = _mm256_sub_pd(
+        _mm256_mul_pd(_mm256_set1_pd(16.0), wx),
+        _mm256_mul_pd(sw, sx),
+    );
+    let n1 = _mm256_add_pd(n0, _mm256_mul_pd(_mm256_set1_pd(64.0), step));
+    let (zero, max) = (_mm256_setzero_pd(), _mm256_set1_pd(65504.0));
+    let round = |n: __m256d| {
+        let q = _mm256_div_pd(n, d);
+        _mm256_cvttpd_epi32(_mm256_min_pd(_mm256_max_pd(q, zero), max))
+    };
+    Some(_mm_packus_epi32(round(n0), round(n1)))
+}
+
+/// [`solve_lanes`] over arrays in pixel order.
+///
+/// # Safety
+///
+/// AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn solve_avx2(
+    halves: &Halves,
+    indices: &[u8; 16],
+) -> Option<([i32; 3], [i32; 3])> {
+    let load = |v: &[i16; 16]| _mm256_loadu_si256(v.as_ptr() as *const __m256i);
+    let idx = _mm256_cvtepu8_epi16(_mm_loadu_si128(indices.as_ptr() as *const __m128i));
+    let t = solve_lanes([load(&halves[0]), load(&halves[1]), load(&halves[2])], idx)?;
+    let mut e = [0i32; 8];
+    _mm256_storeu_si256(e.as_mut_ptr() as *mut __m256i, _mm256_cvtepu16_epi32(t));
+    Some(([e[0], e[1], e[2]], [e[4], e[5], e[6]]))
+}
+
 #[cfg(test)]
 mod oracle {
     use super::super::bc6h;
@@ -343,6 +429,71 @@ mod oracle {
             // SAFETY: AVX2 checked above.
             unsafe { palette_avx2(&bc6h::unquantize_pair(qw, qx), &mut got) };
             assert_eq!(got, bc6h::palette_scalar(qw, qx), "{qw:?} {qx:?}");
+        }
+    }
+
+    /// Both the kernel and its integer scalar twin against the f64 reference:
+    /// degenerate and near-degenerate index sets, extreme and random pixels.
+    #[test]
+    fn solve_matches_scalar_and_reference() {
+        let mut state = 0x6bc6_501e_0000_0003u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state >> 20
+        };
+        for case in 0..400_000u32 {
+            let span = [1, 2, 3, 16][next() as usize % 4];
+            let base = next() % (17 - span);
+            let mut idx: [u8; 16] = std::array::from_fn(|_| (base + next() % span) as u8);
+            if case % 5 == 0 {
+                // One pixel apart from the rest: the smallest determinants.
+                idx = [idx[0]; 16];
+                idx[next() as usize % 16] = (next() % 16) as u8;
+            }
+            let top = [2, 40, 3000, 31744][next() as usize % 4];
+            let floor = next() % (31745 - top);
+            let halves: Halves = std::array::from_fn(|_| {
+                std::array::from_fn(|_| match case % 3 {
+                    0 => [0, 31743][next() as usize % 2],
+                    _ => (floor + next() % top) as i16,
+                })
+            });
+            let px = std::array::from_fn(|i| std::array::from_fn(|c| halves[c][i] as i32));
+            let want = bc6h::reference::ls_endpoints(&px, &idx);
+            assert_eq!(
+                bc6h::ls_endpoints_scalar(&halves, &idx),
+                want,
+                "case {case}"
+            );
+            if avx2() {
+                // SAFETY: AVX2 checked above.
+                let got = unsafe { solve_avx2(&halves, &idx) };
+                assert_eq!(got, want, "case {case} {halves:?} {idx:?}");
+            }
+        }
+    }
+
+    /// Few distinct values, so exact ties between palette entries are common.
+    #[test]
+    fn fit_keeps_the_lowest_index_on_ties() {
+        if !avx2() {
+            return;
+        }
+        let mut state = 0x6bc6_71e5_0000_0007u64;
+        for case in 0..60_000u32 {
+            let mut value = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 20) % 5) as i16 * [1, 100, 7935][case as usize % 3]
+            };
+            let halves: Halves = std::array::from_fn(|_| std::array::from_fn(|_| value()));
+            let pal: Halves = std::array::from_fn(|_| std::array::from_fn(|_| value()));
+            // SAFETY: AVX2 checked above.
+            let got = unsafe { fit_avx2(&halves, &pal) };
+            assert_eq!(got, bc6h::fit_scalar(&halves, &pal), "case {case}");
         }
     }
 }
