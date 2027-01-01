@@ -29,9 +29,9 @@
 use core::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_and_si128, _mm_cvtsi64_si128, _mm_loadl_epi64, _mm_loadu_si128,
     _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_set_epi16,
-    _mm_set_epi32, _mm_set_epi64x, _mm_setr_epi16, _mm_setr_epi8, _mm_shuffle_epi8, _mm_srai_epi16,
-    _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128, _mm_unpackhi_epi16, _mm_unpackhi_epi8,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi64, _mm_unpacklo_epi8,
+    _mm_set_epi64x, _mm_setr_epi16, _mm_setr_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+    _mm_srai_epi16, _mm_srli_epi16, _mm_storel_epi64, _mm_storeu_si128, _mm_unpackhi_epi16,
+    _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi64, _mm_unpacklo_epi8,
 };
 
 /// Whole-block AVX2 kernels for BC7.
@@ -423,6 +423,56 @@ pub(super) fn has_pshufb() -> bool {
 // without the `decode` feature).
 pub(crate) use crate::simd_tables::BC1_SEL;
 
+/// The four RGB palette entries of a BC1 colour block, alpha bytes zero.
+///
+/// `ends` is the block's first four bytes. `four` selects the four-colour
+/// layout; without it entry 2 is the midpoint and entry 3 is zero.
+///
+/// The fields are parked as `r << 2, g << 1, b << 2`, and every rounding
+/// multiply-and-shift of [`super::bcn::bc1_palette`] has a `pmulhrsw` constant
+/// that reproduces it over its whole input range. The endpoint expansions equal
+/// the third-point formula at `3 * x`, so all four entries of the four-colour
+/// layout share one constant per channel.
+///
+/// Proven equal to the scalar build by `bc1_palette_xmm_matches_scalar`.
+#[inline]
+#[target_feature(enable = "ssse3")]
+unsafe fn bc1_palette_xmm(ends: u32, four: bool) -> __m128i {
+    use core::arch::x86_64::{
+        _mm_cvtsi32_si128, _mm_mulhi_epu16, _mm_mulhrs_epi16, _mm_shuffle_epi32,
+    };
+    // Lanes `r g b 0` of each endpoint; blue goes to the high byte so that one
+    // unsigned high multiply can shift all three right.
+    let sel = _mm_setr_epi8(0, 1, 0, 1, -1, 0, -1, -1, 2, 3, 2, 3, -1, 2, -1, -1);
+    let mask = _mm_setr_epi16(
+        0xf800u16 as i16,
+        0x07e0,
+        0x1f00,
+        0,
+        0xf800u16 as i16,
+        0x07e0,
+        0x1f00,
+        0,
+    );
+    let park = _mm_setr_epi16(128, 4096, 1024, 0, 128, 4096, 1024, 0);
+    let third = _mm_setr_epi16(22461, 22105, 22461, 0, 22461, 22105, 22461, 0);
+    let v = _mm_and_si128(_mm_shuffle_epi8(_mm_cvtsi32_si128(ends as i32), sel), mask);
+    let v = _mm_mulhi_epu16(v, park);
+    let twice = _mm_add_epi16(v, v);
+    let p01 = _mm_mulhrs_epi16(_mm_add_epi16(twice, v), third);
+    let p23 = if four {
+        let swapped = _mm_shuffle_epi32::<0b01_00_11_10>(v);
+        _mm_mulhrs_epi16(_mm_add_epi16(twice, swapped), third)
+    } else {
+        // The midpoint constants are only exact one bit further up, hence the
+        // doubled sum.
+        let half = _mm_setr_epi16(16847, 16580, 16847, 0, 0, 0, 0, 0);
+        let sum = _mm_add_epi16(twice, _mm_shuffle_epi32::<0b01_00_11_10>(twice));
+        _mm_mulhrs_epi16(sum, half)
+    };
+    _mm_packus_epi16(p01, p23)
+}
+
 /// Decode a whole BC1 surface, four pixels per `pshufb`.
 ///
 /// A BC1 palette is four RGBA entries — exactly sixteen bytes, exactly one
@@ -440,8 +490,8 @@ pub(crate) use crate::simd_tables::BC1_SEL;
 /// the call), and passing the palette by value made the
 /// caller spill it to stack for the callee to reload — a store-forwarding
 /// stall worth a further 14%. Hoisting the boundary above the loop removes
-/// both: one feature check per surface, and [`bc1_palette`] inlines in, so the
-/// palette is built in registers and never reaches memory.
+/// both: one feature check per surface, and [`bc1_palette_xmm`] inlines in, so
+/// the palette is built in registers and never reaches memory.
 ///
 /// # Safety
 ///
@@ -465,9 +515,15 @@ pub(super) unsafe fn bc1_blocks_ssse3(
         for bx in 0..run_x {
             let bi = (by * grid_x + bx) * 8;
             let blk = core::slice::from_raw_parts(src.add(bi), 8);
-            let pal = super::bcn::bc1_palette(blk, false);
-            // Four u32 in registers straight into one xmm: no stack round trip.
-            let p = _mm_set_epi32(pal[3] as i32, pal[2] as i32, pal[1] as i32, pal[0] as i32);
+            let ends = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+            // Opaque entries except index 3 of the three-colour layout, which
+            // is transparent black.
+            let p = if ends as u16 > (ends >> 16) as u16 {
+                _mm_or_si128(bc1_palette_xmm(ends, true), _mm_set1_epi32(!RGB_MASK))
+            } else {
+                let alpha = _mm_setr_epi32(!RGB_MASK, !RGB_MASK, !RGB_MASK, 0);
+                _mm_or_si128(bc1_palette_xmm(ends, false), alpha)
+            };
             let idx = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
             let o = (by * 4 * out_w + bx * 4) * 4;
             for row in 0..4usize {
@@ -483,8 +539,7 @@ pub(super) unsafe fn bc1_blocks_ssse3(
     }
 }
 
-/// Per-pixel mask keeping RGB and clearing alpha, so a decoded alpha byte can be
-/// `or`ed straight in.
+/// The colour bytes of a pixel; its complement is an opaque alpha.
 const RGB_MASK: i32 = 0x00ff_ffff;
 
 /// Two BC2 alpha pixels, indexed by the byte holding their two 4-bit values.
@@ -551,15 +606,15 @@ pub(super) unsafe fn bc2_blocks_ssse3(
     let pitch = out_w * 4;
     let src = data.as_ptr();
     let dst = out.as_mut_ptr();
-    let keep = _mm_set1_epi32(RGB_MASK);
     for by in 0..run_y {
         for bx in 0..run_x {
             let bi = (by * grid_x + bx) * 16;
             let blk = core::slice::from_raw_parts(src.add(bi), 16);
             // `true`: BC2 colour blocks are always four-colour, whatever the
             // endpoint order.
-            let pal = super::bcn::bc1_palette(&blk[8..16], true);
-            let p = _mm_set_epi32(pal[3] as i32, pal[2] as i32, pal[1] as i32, pal[0] as i32);
+            // Alpha bytes are zero, so the decoded alpha is `or`ed straight in.
+            let ends = u32::from_le_bytes([blk[8], blk[9], blk[10], blk[11]]);
+            let p = bc1_palette_xmm(ends, true);
             let idx = u32::from_le_bytes([blk[12], blk[13], blk[14], blk[15]]);
             let o = (by * 4 * out_w + bx * 4) * 4;
             for row in 0..4usize {
@@ -575,7 +630,7 @@ pub(super) unsafe fn bc2_blocks_ssse3(
                 );
                 _mm_storeu_si128(
                     dst.add(o + row * pitch) as *mut __m128i,
-                    _mm_or_si128(_mm_and_si128(colour, keep), alpha),
+                    _mm_or_si128(colour, alpha),
                 );
             }
         }
@@ -658,13 +713,13 @@ pub(super) unsafe fn bc3_blocks_ssse3(
     let pitch = out_w * 4;
     let src = data.as_ptr();
     let dst = out.as_mut_ptr();
-    let keep = _mm_set1_epi32(RGB_MASK);
     for by in 0..run_y {
         for bx in 0..run_x {
             let bi = (by * grid_x + bx) * 16;
             let blk = core::slice::from_raw_parts(src.add(bi), 16);
-            let pal = super::bcn::bc1_palette(&blk[8..16], true);
-            let p = _mm_set_epi32(pal[3] as i32, pal[2] as i32, pal[1] as i32, pal[0] as i32);
+            // Alpha bytes are zero, so the decoded alpha is `or`ed straight in.
+            let ends = u32::from_le_bytes([blk[8], blk[9], blk[10], blk[11]]);
+            let p = bc1_palette_xmm(ends, true);
             let cidx = u32::from_le_bytes([blk[12], blk[13], blk[14], blk[15]]);
             // Alpha palette built in-register — see `bc3_alpha_xmm`. Same
             // feature set, so it inlines here; no scalar build, no `movq`.
@@ -693,7 +748,7 @@ pub(super) unsafe fn bc3_blocks_ssse3(
                 let alpha = _mm_shuffle_epi8(apal, sel);
                 _mm_storeu_si128(
                     dst.add(o + row * pitch) as *mut __m128i,
-                    _mm_or_si128(_mm_and_si128(colour, keep), alpha),
+                    _mm_or_si128(colour, alpha),
                 );
             }
         }
@@ -1044,6 +1099,52 @@ mod tests {
             state ^= state >> 7;
             state ^= state << 17;
             check(state & 0x0000_FFFF_FFFF_FFFF);
+        }
+    }
+
+    /// The BC1 palette in registers against the scalar build, both layouts. The
+    /// three channels never mix, so every `(a, b)` pair of each channel is the
+    /// whole domain; the other two fields vary alongside to expose a leak.
+    #[test]
+    fn bc1_palette_xmm_matches_scalar() {
+        if !has_pshufb() {
+            eprintln!("SSSE3 not available; skipping");
+            return;
+        }
+        let check = |c0: u32, c1: u32| {
+            let ends = c0 | (c1 << 16);
+            for four in [true, false] {
+                // SAFETY: SSSE3 checked above.
+                let got = unsafe {
+                    let mut out = [0u8; 16];
+                    let p = bc1_palette_xmm(ends, four);
+                    _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, p);
+                    out
+                };
+                let want = if four || c0 <= c1 {
+                    super::super::bcn::bc1_palette(&ends.to_le_bytes(), four)
+                } else {
+                    // The scalar build only takes the midpoint when the order
+                    // asks for it; the midpoint itself is symmetric.
+                    let flipped = c1 | (c0 << 16);
+                    let p = super::super::bcn::bc1_palette(&flipped.to_le_bytes(), false);
+                    [p[1], p[0], p[2], p[3]]
+                };
+                for (k, w) in want.iter().enumerate() {
+                    let rgb = (w & RGB_MASK as u32).to_le_bytes();
+                    assert_eq!(got[k * 4..k * 4 + 4], rgb, "{ends:#010x} {four} entry {k}");
+                }
+            }
+        };
+        for a in 0..64u32 {
+            for b in 0..64u32 {
+                let (x, y) = ((a * 7 + b) & 31, (b * 11 + a * 3) & 31);
+                check(x << 11 | a << 5 | y, y << 11 | b << 5 | x);
+                let (a5, b5) = (a & 31, b & 31);
+                check(a5 << 11 | b << 5 | b5, b5 << 11 | a << 5 | a5);
+                check(a5 << 11 | (63 - b) << 5, b5 << 11 | 63);
+                check(0x07e0 | a5, 31 << 11 | b5);
+            }
         }
     }
 

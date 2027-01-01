@@ -337,12 +337,7 @@ fn check_out_len(out: &[u8], out_w: usize, out_h: usize) -> Result<(), Error> {
 
 /// The four RGBA palette entries of a BC1 colour block.
 ///
-/// Split out of [`bc1_color_block`] so the SSSE3 block loop can share it. It is
-/// a plain `#[inline]` function, not a `#[target_feature]` one, which is
-/// deliberate: a plain function inlines into a `#[target_feature]` caller, so
-/// the palette is built in registers there and never round-trips through the
-/// stack. Building it element-wise on the far side of an ABI boundary cost
-/// +14% against the scalar loop it was meant to beat.
+/// The scalar form, and the oracle of the SSSE3 loops' `bc1_palette_xmm`.
 #[inline]
 pub(super) fn bc1_palette(blk: &[u8], opaque: bool) -> [u32; 4] {
     let c0 = u16::from_le_bytes([blk[0], blk[1]]) as u32;
