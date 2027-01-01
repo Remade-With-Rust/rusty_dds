@@ -110,12 +110,6 @@ pub(super) const W2: [u32; 4] = [0, 21, 43, 64];
 /// 3-bit BC7 interpolation weights (symmetric: W3[7-i] == 64 - W3[i]).
 pub(super) const W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
 
-/// 7-bit color endpoint dequant (no p-bit): v' = (v<<1) | (v>>6).
-#[inline]
-pub(super) fn unquant7(v: u8) -> u8 {
-    (v << 1) | (v >> 6)
-}
-
 /// The three colour endpoint seeds modes 4 and 5 both search.
 ///
 /// All three are pure functions of `pixels`, and modes 4 and 5 run on the *same*
@@ -210,47 +204,12 @@ pub(super) fn try_bc7_mode5(
     }
 
     // --- color half: 7-bit endpoints, RGB-only search (BC1-shaped) ---
-    let (mut best_c, mut c_err) = fit_color_mode5(pixels, seeds.extrema.0, seeds.extrema.1);
-    {
-        // A seed identical to one already fitted cannot change anything: same
-        // endpoints give the same palette, the same indices and the same error,
-        // and the guard below is a strict `<`. Measured at 1.04 such fits per
-        // block, so skipping them is free and exact.
-        if seeds.cminmax != seeds.extrema {
-            let cand = fit_color_mode5(pixels, seeds.cminmax.0, seeds.cminmax.1);
-            if cand.1 < c_err {
-                c_err = cand.1;
-                best_c = cand.0;
-            }
-        }
-        if let Some((pa, pb)) = seeds.pca(pixels) {
-            if (pa, pb) != seeds.extrema && (pa, pb) != seeds.cminmax {
-                let cand = fit_color_mode5(pixels, pa, pb);
-                if cand.1 < c_err {
-                    c_err = cand.1;
-                    best_c = cand.0;
-                }
-            }
-        }
-        // One LS refit round from the winner's indices.
-        if let Some((e0, e1)) = ls_endpoints_mode5(pixels, &best_c.2) {
-            let cand = fit_color_mode5(pixels, e0, e1);
-            if cand.1 < c_err {
-                c_err = cand.1;
-                best_c = cand.0;
-            }
-        }
-    }
-    let (c_ep0, c_ep1, c_idx) = best_c;
-
-    let err = c_err as i64 + a_err as i64;
+    let c = color_search::<1>(pixels, seeds);
+    let err = c.err as i64 + a_err as i64;
     if err >= err_limit {
         return None;
     }
-    Some((
-        pack_bc7_mode5(rotation, c_ep0, c_ep1, a_ep0, a_ep1, &c_idx, &a_idx),
-        err,
-    ))
+    Some((pack_bc7_mode5(rotation, &c, a_ep0, a_ep1, &a_idx), err))
 }
 
 /// Mode 4, isb 0: 5-bit color endpoints + 2-bit color indices, 6-bit alpha
@@ -261,40 +220,10 @@ pub(super) fn try_bc7_mode4(
     err_limit: i64,
 ) -> Option<([u8; 16], i64)> {
     // Color half (5-bit endpoints, W2): same seed set as mode 5.
-    let (mut best_c, mut c_err) = fit_color_mode4(pixels, seeds.extrema.0, seeds.extrema.1);
-    {
-        // A seed identical to one already fitted cannot change anything: same
-        // endpoints give the same palette, the same indices and the same error,
-        // and the guard below is a strict `<`. Measured at 1.04 such fits per
-        // block, so skipping them is free and exact.
-        if seeds.cminmax != seeds.extrema {
-            let cand = fit_color_mode4(pixels, seeds.cminmax.0, seeds.cminmax.1);
-            if cand.1 < c_err {
-                c_err = cand.1;
-                best_c = cand.0;
-            }
-        }
-        if let Some((pa, pb)) = seeds.pca(pixels) {
-            if (pa, pb) != seeds.extrema && (pa, pb) != seeds.cminmax {
-                let cand = fit_color_mode4(pixels, pa, pb);
-                if cand.1 < c_err {
-                    c_err = cand.1;
-                    best_c = cand.0;
-                }
-            }
-        }
-        if let Some((e0, e1)) = ls_endpoints_mode5(pixels, &best_c.2) {
-            let cand = fit_color_mode4(pixels, e0, e1);
-            if cand.1 < c_err {
-                c_err = cand.1;
-                best_c = cand.0;
-            }
-        }
-    }
-    let (c_ep0, c_ep1, c_idx) = best_c;
+    let c = color_search::<3>(pixels, seeds);
     // Alpha error is non-negative, so this mode can no longer win: skip the
     // whole alpha search, seed and neighbourhood both. Fires on 69% of blocks.
-    if c_err as i64 >= err_limit {
+    if c.err as i64 >= err_limit {
         return None;
     }
 
@@ -331,19 +260,101 @@ pub(super) fn try_bc7_mode4(
         }
     }
 
-    let err = c_err as i64 + a_err as i64;
+    let err = c.err as i64 + a_err as i64;
     if err >= err_limit {
         return None;
     }
-    Some((
-        pack_bc7_mode4(c_ep0, c_ep1, a_ep0, a_ep1, &c_idx, &a_idx),
-        err,
-    ))
+    Some((pack_bc7_mode4(&c, a_ep0, a_ep1, &a_idx), err))
 }
 
+/// One evaluated mode-4/5 colour half.
+///
+/// The endpoints are quantized and held as `0x00BBGGRR` words; `table` carries
+/// two index bits per pixel, pixel 0 lowest, which is also the block's layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ColorFit {
+    pub(super) q0: u32,
+    pub(super) q1: u32,
+    pub(super) table: u32,
+    pub(super) err: i32,
+}
+
+impl ColorFit {
+    /// Apply the anchor rule: pixel 0's index must have its high bit clear.
+    /// Exchanging the endpoints turns index `i` into `3 - i`, i.e. `!i`, and
+    /// `W2` is symmetric, so the reconstruction does not move.
+    #[inline]
+    pub(super) fn anchored(self) -> Self {
+        if self.table & 2 == 0 {
+            return self;
+        }
+        Self {
+            q0: self.q1,
+            q1: self.q0,
+            table: !self.table,
+            err: self.err,
+        }
+    }
+}
+
+/// Drop each channel's low `SH` bits: 3 for mode 4's five-bit endpoints, 1 for
+/// mode 5's seven-bit ones.
 #[inline]
-pub(super) fn unquant5(v: u8) -> u8 {
-    (v << 3) | (v >> 2)
+pub(super) fn quantize_rgb<const SH: u32>(e: [u8; 3]) -> u32 {
+    (u32::from_le_bytes([e[0], e[1], e[2], 0]) >> SH) & ((0xFF >> SH) * 0x01_0101)
+}
+
+/// Expand the three channels back to eight bits by replicating their high bits:
+/// `(v << 3) | (v >> 2)` for five bits, `(v << 1) | (v >> 6)` for seven.
+#[inline]
+pub(super) fn unquantize_rgb<const SH: u32>(q: u32) -> u32 {
+    (q << SH) | ((q >> (8 - 2 * SH)) & ((0xFF >> (8 - SH)) * 0x01_0101))
+}
+
+/// One key for an endpoint pair in either order.
+#[inline]
+pub(super) fn pair_key(a: u32, b: u32) -> u64 {
+    ((a.min(b) as u64) << 32) | a.max(b) as u64
+}
+
+/// Colour search of modes 4 and 5: the luma extremes, the channel box, the
+/// principal axis, then one least-squares refit of the winner.
+///
+/// Two kinds of candidate are known to lose and are not fitted. Once the error
+/// is zero no later candidate can be strictly better. And a candidate that
+/// quantizes to endpoints already tried, in either order, builds the same
+/// palette (`W2` is symmetric), so its error cannot be strictly smaller either.
+pub(super) fn color_search<const SH: u32>(pixels: &[[u8; 4]; 16], seeds: &ColorSeeds) -> ColorFit {
+    let quantize = |(a, b)| (quantize_rgb::<SH>(a), quantize_rgb::<SH>(b));
+    let (q0, q1) = quantize(seeds.extrema);
+    let mut best = fit_color::<SH>(pixels, q0, q1);
+    let mut tried = [pair_key(q0, q1); 3];
+    for step in 1..=3usize {
+        if best.err == 0 {
+            break;
+        }
+        let cand = match step {
+            1 => Some(seeds.cminmax),
+            2 => seeds.pca(pixels),
+            _ => ls_endpoints_mode5(pixels, best.table),
+        };
+        let Some(cand) = cand else {
+            continue;
+        };
+        let (q0, q1) = quantize(cand);
+        let key = pair_key(q0, q1);
+        if tried.contains(&key) {
+            continue;
+        }
+        if let Some(slot) = tried.get_mut(step) {
+            *slot = key;
+        }
+        let fit = fit_color::<SH>(pixels, q0, q1);
+        if fit.err < best.err {
+            best = fit;
+        }
+    }
+    best
 }
 
 #[inline]
@@ -357,21 +368,17 @@ pub(super) fn unquant6(v: u8) -> u8 {
 /// This scan is character-for-character [`super::bc1::bc1_fit_4color_scalar`] —
 /// same `sqr_rgb`, same strict `<`, same lowest-index tie-break — so modes 4 and
 /// 5 reuse that kernel and the 200 000-case oracle that already guards it,
-/// rather than growing a third copy. The only difference is the output form:
-/// BC1 wants a packed 2-bit table, these want `[u8; 16]`.
+/// rather than growing a third copy. The output is BC1's packed 2-bit table.
 ///
 /// A doubling probe puts the four mode-4/5 fits at **~24% of BC7 encode**.
 #[inline]
-fn fit_indices_rgb4(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> ([u8; 16], i32) {
+fn fit_indices_rgb4(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> (u32, i32) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if simd::has_avx2() {
         // `i32::MAX` disables the abort: the largest possible error is
         // 16 * 3 * 255^2 = 3_121_200, so `Some` is guaranteed here.
-        if let Some((table, err)) = simd::bc1_fit_4color_avx2(pixels, pal, i32::MAX) {
-            return (
-                core::array::from_fn(|i| ((table >> (2 * i)) & 3) as u8),
-                err,
-            );
+        if let Some(fit) = simd::bc1_fit_4color_avx2(pixels, pal, i32::MAX) {
+            return fit;
         }
     }
     fit_indices_rgb4_scalar(pixels, pal)
@@ -386,23 +393,23 @@ fn fit_indices_rgb4(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> ([u8; 16], i3
 /// that never run it.
 #[cold]
 #[inline(never)]
-fn fit_indices_rgb4_scalar(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> ([u8; 16], i32) {
-    let mut idx = [0u8; 16];
+fn fit_indices_rgb4_scalar(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> (u32, i32) {
+    let mut table = 0u32;
     let mut err = 0i32;
     for (i, p) in pixels.iter().enumerate() {
-        let mut bi = 0u8;
+        let mut bi = 0u32;
         let mut be = i32::MAX;
         for (j, pc) in pal.iter().enumerate() {
             let e = sqr_rgb([p[0], p[1], p[2]], *pc);
             if e < be {
                 be = e;
-                bi = j as u8;
+                bi = j as u32;
             }
         }
-        idx[i] = bi;
+        table |= bi << (2 * i);
         err += be;
     }
-    (idx, err)
+    (table, err)
 }
 
 /// Nearest of eight single-channel palette entries for sixteen samples.
@@ -458,36 +465,18 @@ fn fit_indices_alpha4(alpha: &[u8; 16], pal: &[u8; 4]) -> ([u8; 16], i32) {
     fit_indices_alpha8(alpha, &pal8)
 }
 
-/// Quantised mode-4 colour endpoints and indices: (q0, q1, indices).
-type Mode4ColorFit = ([u8; 3], [u8; 3], [u8; 16]);
-
-pub(super) fn fit_color_mode4(
-    pixels: &[[u8; 4]; 16],
-    e0: [u8; 3],
-    e1: [u8; 3],
-) -> (Mode4ColorFit, i32) {
-    let mut q0 = [0u8; 3];
-    let mut q1 = [0u8; 3];
-    for c in 0..3 {
-        q0[c] = e0[c] >> 3;
-        q1[c] = e1[c] >> 3;
-    }
-    let c0 = [unquant5(q0[0]), unquant5(q0[1]), unquant5(q0[2])];
-    let c1 = [unquant5(q1[0]), unquant5(q1[1]), unquant5(q1[2])];
+/// Fit the block's RGB to the palette of one quantized endpoint pair.
+pub(super) fn fit_color<const SH: u32>(pixels: &[[u8; 4]; 16], q0: u32, q1: u32) -> ColorFit {
+    let c0 = unquantize_rgb::<SH>(q0).to_le_bytes();
+    let c1 = unquantize_rgb::<SH>(q1).to_le_bytes();
     let mut pal = [[0u8; 3]; 4];
     for (k, &w) in W2.iter().enumerate() {
         for c in 0..3 {
             pal[k][c] = (((64 - w) * c0[c] as u32 + w * c1[c] as u32 + 32) / 64) as u8;
         }
     }
-    let (mut idx, err) = fit_indices_rgb4(pixels, &pal);
-    if idx[0] >= 2 {
-        std::mem::swap(&mut q0, &mut q1);
-        for v in idx.iter_mut() {
-            *v = 3 - *v;
-        }
-    }
-    ((q0, q1, idx), err)
+    let (table, err) = fit_indices_rgb4(pixels, &pal);
+    ColorFit { q0, q1, table, err }.anchored()
 }
 
 /// Score one 6-bit alpha endpoint pair with the 8-entry W3 palette; anchor
@@ -510,14 +499,7 @@ pub(super) fn score_alpha_mode4(alpha: &[u8; 16], q0: u8, q1: u8) -> (u8, u8, [u
     (r0, r1, idx, err)
 }
 
-pub(super) fn pack_bc7_mode4(
-    c0: [u8; 3],
-    c1: [u8; 3],
-    a0: u8,
-    a1: u8,
-    c_idx: &[u8; 16],
-    a_idx: &[u8; 16],
-) -> [u8; 16] {
+pub(super) fn pack_bc7_mode4(color: &ColorFit, a0: u8, a1: u8, a_idx: &[u8; 16]) -> [u8; 16] {
     let mut bw = BitWriter::default();
     // Mode 4: four 0 bits then a 1.
     for _ in 0..4 {
@@ -527,15 +509,13 @@ pub(super) fn pack_bc7_mode4(
     bw.write_bits(0, 2); // rotation 0
     bw.write_bits(0, 1); // isb 0: 2-bit color, 3-bit alpha
     for c in 0..3 {
-        bw.write_bits(c0[c] as u32, 5);
-        bw.write_bits(c1[c] as u32, 5);
+        bw.write_bits(color.q0 >> (8 * c), 5);
+        bw.write_bits(color.q1 >> (8 * c), 5);
     }
     bw.write_bits(a0 as u32, 6);
     bw.write_bits(a1 as u32, 6);
-    bw.write_bits(c_idx[0] as u32, 1);
-    for &v in &c_idx[1..] {
-        bw.write_bits(v as u32, 2);
-    }
+    // The index table as it stands, less the anchor's high bit.
+    bw.write_bits((color.table & 1) | ((color.table >> 2) << 1), 31);
     bw.write_bits(a_idx[0] as u32, 2);
     for &v in &a_idx[1..] {
         bw.write_bits(v as u32, 3);
@@ -543,50 +523,9 @@ pub(super) fn pack_bc7_mode4(
     bw.into_array()
 }
 
-/// Fit the mode-5 color half for one endpoint seed; returns
-/// ((q0, q1, indices), rgb_sse) with the anchor constraint applied.
-#[allow(clippy::type_complexity)]
-pub(super) fn fit_color_mode5(
-    pixels: &[[u8; 4]; 16],
-    e0: [u8; 3],
-    e1: [u8; 3],
-) -> (([u8; 3], [u8; 3], [u8; 16]), i32) {
-    let mut q0 = [0u8; 3];
-    let mut q1 = [0u8; 3];
-    for c in 0..3 {
-        q0[c] = e0[c] >> 1;
-        q1[c] = e1[c] >> 1;
-    }
-    let pal = palette_mode5_color(q0, q1);
-    let (mut idx, err) = fit_indices_rgb4(pixels, &pal);
-    // Anchor: idx[0] MSB must be 0 (W2 symmetry keeps recon identical).
-    if idx[0] >= 2 {
-        std::mem::swap(&mut q0, &mut q1);
-        for v in idx.iter_mut() {
-            *v = 3 - *v;
-        }
-    }
-    ((q0, q1, idx), err)
-}
-
-pub(super) fn palette_mode5_color(q0: [u8; 3], q1: [u8; 3]) -> [[u8; 3]; 4] {
-    let c0 = [unquant7(q0[0]), unquant7(q0[1]), unquant7(q0[2])];
-    let c1 = [unquant7(q1[0]), unquant7(q1[1]), unquant7(q1[2])];
-    let mut pal = [[0u8; 3]; 4];
-    for (k, &w) in W2.iter().enumerate() {
-        for c in 0..3 {
-            pal[k][c] = (((64 - w) * c0[c] as u32 + w * c1[c] as u32 + 32) / 64) as u8;
-        }
-    }
-    pal
-}
-
 /// LS endpoints for the 2-bit color indices (same normal equations as the
 /// mode-6 refine, W2 weights, RGB only).
-pub(super) fn ls_endpoints_mode5(
-    pixels: &[[u8; 4]; 16],
-    indices: &[u8; 16],
-) -> Option<([u8; 3], [u8; 3])> {
+pub(super) fn ls_endpoints_mode5(pixels: &[[u8; 4]; 16], table: u32) -> Option<([u8; 3], [u8; 3])> {
     #[cfg(test)]
     probe_counters::LS_MODE5.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     const WF: [f32; 4] = [0.0, 21.0 / 64.0, 43.0 / 64.0, 1.0];
@@ -596,13 +535,7 @@ pub(super) fn ls_endpoints_mode5(
     let mut b0 = [0f32; 3];
     let mut b1 = [0f32; 3];
     for (i, p) in pixels.iter().enumerate() {
-        // Masked, not because the index can exceed the table but because the
-        // COMPILER cannot see that it cannot. `indices` is a `[u8; 16]` of
-        // 2-bit values, so `& 3` is a no-op on every input the encoder can
-        // produce — and it turns a bounds check plus a panic landing pad into
-        // nothing at all.
-        debug_assert!(indices[i] < 4);
-        let w = WF[(indices[i] & 3) as usize];
+        let w = WF[((table >> (2 * i)) & 3) as usize];
         let u = 1.0 - w;
         a00 += u * u;
         a01 += u * w;
@@ -715,11 +648,9 @@ pub(super) fn score_alpha_mode5(alpha: &[u8; 16], c0: u8, c1: u8) -> (u8, u8, [u
 
 pub(super) fn pack_bc7_mode5(
     rotation: u8,
-    c0: [u8; 3],
-    c1: [u8; 3],
+    color: &ColorFit,
     a0: u8,
     a1: u8,
-    c_idx: &[u8; 16],
     a_idx: &[u8; 16],
 ) -> [u8; 16] {
     let mut bw = BitWriter::default();
@@ -730,15 +661,13 @@ pub(super) fn pack_bc7_mode5(
     bw.write_bits(1, 1);
     bw.write_bits(rotation as u32, 2);
     for c in 0..3 {
-        bw.write_bits(c0[c] as u32, 7);
-        bw.write_bits(c1[c] as u32, 7);
+        bw.write_bits(color.q0 >> (8 * c), 7);
+        bw.write_bits(color.q1 >> (8 * c), 7);
     }
     bw.write_bits(a0 as u32, 8);
     bw.write_bits(a1 as u32, 8);
-    bw.write_bits(c_idx[0] as u32, 1);
-    for &v in &c_idx[1..] {
-        bw.write_bits(v as u32, 2);
-    }
+    // The index table as it stands, less the anchor's high bit.
+    bw.write_bits((color.table & 1) | ((color.table >> 2) << 1), 31);
     bw.write_bits(a_idx[0] as u32, 1);
     for &v in &a_idx[1..] {
         bw.write_bits(v as u32, 2);
@@ -1512,6 +1441,50 @@ pub(super) fn quantize_7p(c: [u8; 4]) -> ([u8; 4], u8) {
 
 #[cfg(test)]
 mod qtab_tests {
+
+    /// The word forms of the mode-4/5 endpoint rounding against the per-channel
+    /// definition, for every channel value.
+    #[test]
+    fn rgb_quantizers_match_the_channel_form() {
+        for v in 0..=255u8 {
+            let e = [v, !v, v.rotate_left(3)];
+            let q5 = super::quantize_rgb::<3>(e);
+            let q7 = super::quantize_rgb::<1>(e);
+            assert_eq!(q5.to_le_bytes(), [e[0] >> 3, e[1] >> 3, e[2] >> 3, 0]);
+            assert_eq!(q7.to_le_bytes(), [e[0] >> 1, e[1] >> 1, e[2] >> 1, 0]);
+            let (u5, u7) = (
+                super::unquantize_rgb::<3>(q5).to_le_bytes(),
+                super::unquantize_rgb::<1>(q7).to_le_bytes(),
+            );
+            for (c, &x) in e.iter().enumerate() {
+                let (a, b) = (x >> 3, x >> 1);
+                assert_eq!((u5[c], u7[c]), ((a << 3) | (a >> 2), (b << 1) | (b >> 6)));
+            }
+            assert_eq!((u5[3], u7[3]), (0, 0));
+        }
+    }
+
+    /// Exchanging the ends of a mode-4/5 colour pair must leave the error
+    /// unchanged: this is what lets `color_search` skip it.
+    #[test]
+    fn color_error_is_symmetric_in_the_endpoints() {
+        let mut state = 0xbb67_ae85_84ca_a73bu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..20_000u32 {
+            let px: [[u8; 4]; 16] = core::array::from_fn(|_| ((next() >> 16) as u32).to_le_bytes());
+            let (a, b) = (next() as u32 & 0x1F_1F1F, next() as u32 & 0x1F_1F1F);
+            let fwd = super::fit_color::<3>(&px, a, b).err;
+            assert_eq!(fwd, super::fit_color::<3>(&px, b, a).err, "case {case}");
+            let (a, b) = (next() as u32 & 0x7F_7F7F, next() as u32 & 0x7F_7F7F);
+            let fwd = super::fit_color::<1>(&px, a, b).err;
+            assert_eq!(fwd, super::fit_color::<1>(&px, b, a).err, "case {case}");
+        }
+    }
 
     /// Exchanging a seed's ends must leave the mode-6 error unchanged: this is
     /// what lets `bc7_mode6_seeds_extra` drop a swapped pair.
