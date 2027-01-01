@@ -98,8 +98,12 @@ fn palette(qw: [i32; 3], qx: [i32; 3]) -> [[i32; 3]; 16] {
     pal
 }
 
+/// A block's pixels as half bits, one array per channel. Values are at most
+/// 0x7BFF, so they are non-negative as `i16`.
+type Halves = [[i16; 16]; 3];
+
 /// Fit indices for one palette; returns (indices, SSE in half-bits domain).
-fn fit(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
+fn fit(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if crate::encode::blocks::simd_avx2() {
         // SAFETY: guarded by the runtime check above.
@@ -115,16 +119,16 @@ fn fit(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
 /// does run.
 #[cold]
 #[inline(never)]
-fn fit_scalar(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
+fn fit_scalar(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
     let mut idx = [0u8; 16];
     let mut err = 0i64;
-    for (i, px) in halves.iter().enumerate() {
+    for (i, best) in idx.iter_mut().enumerate() {
         let mut bi = 0u8;
         let mut be = i64::MAX;
         for (k, p) in pal.iter().enumerate() {
             let mut e = 0i64;
             for c in 0..3 {
-                let d = (p[c] - px[c]) as i64;
+                let d = (p[c] - halves[c][i] as i32) as i64;
                 e += d * d;
             }
             if e < be {
@@ -132,7 +136,7 @@ fn fit_scalar(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) 
                 bi = k as u8;
             }
         }
-        idx[i] = bi;
+        *best = bi;
         err += be;
     }
     (idx, err)
@@ -156,17 +160,14 @@ fn fit_scalar(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) 
 /// and `cmpgt(best, cur)` on biased values is exactly `cur < best` unsigned.
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn fit_avx2(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
+unsafe fn fit_avx2(halves: &Halves, pal: &[[i32; 3]; 16]) -> ([u8; 16], i64) {
     use std::arch::x86_64::*;
 
-    // Structure-of-arrays once per fit, not once per palette entry.
-    let mut ch = [[0i32; 16]; 3];
-    for (i, px) in halves.iter().enumerate() {
-        ch[0][i] = px[0];
-        ch[1][i] = px[1];
-        ch[2][i] = px[2];
-    }
-    let ld = |c: usize, h: usize| _mm256_loadu_si256(ch[c].as_ptr().add(h * 8) as *const __m256i);
+    let ld = |c: usize, h: usize| {
+        _mm256_cvtepi16_epi32(_mm_loadu_si128(
+            halves[c].as_ptr().add(h * 8) as *const __m128i
+        ))
+    };
     let (r0, r1) = (ld(0, 0), ld(0, 1));
     let (g0, g1) = (ld(1, 0), ld(1, 1));
     let (b0, b1) = (ld(2, 0), ld(2, 1));
@@ -229,7 +230,11 @@ unsafe fn fit_avx2(halves: &[[i32; 3]; 16], pal: &[[i32; 3]; 16]) -> ([u8; 16], 
 
 #[cfg(test)]
 mod fit_oracle {
-    use super::{fit, fit_scalar};
+    use super::{fit, fit_scalar, Halves};
+
+    fn planar(px: &[[i32; 3]; 16]) -> Halves {
+        std::array::from_fn(|c| std::array::from_fn(|i| px[i][c] as i16))
+    }
 
     /// The vector fit must match the scalar one exactly, including the tie-break
     /// (lowest index wins) and the wide half-bit range where a 32-bit signed sum
@@ -282,6 +287,7 @@ mod fit_oracle {
                     }
                 }
             }
+            let halves = planar(&halves);
             assert_eq!(fit(&halves, &pal), fit_scalar(&halves, &pal), "case {case}");
         }
     }
@@ -291,7 +297,7 @@ mod fit_oracle {
 /// anchor pixel needs it.
 #[allow(clippy::type_complexity)]
 fn try_pair(
-    halves: &[[i32; 3]; 16],
+    halves: &Halves,
     mut qw: [i32; 3],
     mut qx: [i32; 3],
 ) -> ([i32; 3], [i32; 3], [u8; 16], i64) {
@@ -311,13 +317,13 @@ fn try_pair(
 /// Encode one 4x4 block of RGBA f32 (alpha ignored) to a mode-11 BC6H_UF16
 /// block.
 pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
-    let mut halves = [[0i32; 3]; 16];
+    let mut halves: Halves = [[0; 16]; 3];
     let mut lo = [i32::MAX; 3];
     let mut hi = [0i32; 3];
     for (i, p) in pixels.iter().enumerate() {
         for c in 0..3 {
             let h = f32_to_half_uf16(p[c]) as i32;
-            halves[i][c] = h;
+            halves[c][i] = h as i16;
             lo[c] = lo[c].min(h);
             hi[c] = hi[c].max(h);
         }
@@ -396,20 +402,20 @@ fn round_clamp_bc6h(x: f64) -> i32 {
 }
 
 /// LS endpoints from current indices (half-bits domain, W4 weights).
-fn ls_endpoints(halves: &[[i32; 3]; 16], indices: &[u8; 16]) -> Option<([i32; 3], [i32; 3])> {
+fn ls_endpoints(halves: &Halves, indices: &[u8; 16]) -> Option<([i32; 3], [i32; 3])> {
     let mut a00 = 0f64;
     let mut a01 = 0f64;
     let mut a11 = 0f64;
     let mut b0 = [0f64; 3];
     let mut b1 = [0f64; 3];
-    for (i, px) in halves.iter().enumerate() {
-        let w = W4[indices[i] as usize] as f64 / 64.0;
+    for (i, &ix) in indices.iter().enumerate() {
+        let w = W4[ix as usize] as f64 / 64.0;
         let u = 1.0 - w;
         a00 += u * u;
         a01 += u * w;
         a11 += w * w;
         for c in 0..3 {
-            let x = px[c] as f64;
+            let x = halves[c][i] as f64;
             b0[c] += u * x;
             b1[c] += w * x;
         }
