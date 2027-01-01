@@ -141,6 +141,7 @@ pub(super) struct Fit {
     pub(super) err: i64,
 }
 
+#[inline]
 pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([u8; 16], i64)> {
     // NOTE: a color-space 2-cluster pre-gate was tried and REVERTED — the
     // biggest winners (startscreen +13.5 dB) are GRADIENT blocks where a
@@ -149,6 +150,16 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
     //
     // Promise gate: the 2-cluster bound must project a >=2x reduction —
     // a marginal promise never survives quantization + 3-bit indices.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if super::simd::has_avx2() && super::simd::m1::shapes_closed_avx2(pixels, err_limit) {
+        return None;
+    }
+    best_open_shape(pixels, err_limit)
+}
+
+/// [`try_bc7_mode1`] past its first gate; out of line, as that stops most blocks.
+#[inline(never)]
+fn best_open_shape(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([u8; 16], i64)> {
     let (bounds, open) = shape_bounds(pixels, err_limit);
     if open == 0 {
         return None;

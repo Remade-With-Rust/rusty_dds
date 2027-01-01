@@ -29,6 +29,130 @@ const SUBSET1: [[i64; 2]; 8] = {
     out
 };
 
+/// `0xFF` where pixel `i < 8` is in subset 1, for shapes 1, 3 and 5. These are
+/// point-symmetric: pixel `15 - i` is always in the other subset.
+const MIRROR: [i64; 3] = {
+    const M: [Members; 8] = member_table();
+    const fn half(m: &Members) -> i64 {
+        let mut sub = [0usize; 16];
+        let mut j = 0;
+        while j < m.n[1] {
+            sub[m.idx[1][j]] = 1;
+            j += 1;
+        }
+        let (mut out, mut i) = (0i64, 0);
+        while i < 8 {
+            assert!(sub[i] != sub[15 - i]);
+            out |= (0xFF * sub[i] as i64) << (8 * i);
+            i += 1;
+        }
+        out
+    }
+    [half(&M[1]), half(&M[3]), half(&M[5])]
+};
+
+/// Whether no shape can pass the gate of `shape_bounds_scalar`. `true` is
+/// certain; `false` leaves the question to the exact bounds.
+pub(in super::super) fn shapes_closed_avx2(pixels: &[[u8; 4]; 16], err_limit: i64) -> bool {
+    debug_assert!(has_avx2() && err_limit >= 0);
+    // Above every doubled bound, and small enough for the sums below.
+    let limit = err_limit.min(1 << 24) as i32;
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above).
+    unsafe { shapes_closed_avx2_impl(pixels, limit) }
+}
+
+/// With `t` the block's channel sums and `a` those of a subset of 8 or 4 pixels,
+/// 16 times the exact SSE to the subset means is `z - |2a - t|^2` for 8/8 shapes
+/// and `z - |4a - t|^2 / 3` for 4/12, where `z = 16 * sum(x^2) - |t|^2`. The
+/// scalar bound truncates what it subtracts, so it is never below the exact SSE:
+/// a shape whose doubled exact SSE reaches the limit is closed there as well.
+#[target_feature(enable = "avx2")]
+unsafe fn shapes_closed_avx2_impl(pixels: &[[u8; 4]; 16], limit: i32) -> bool {
+    let src = pixels.as_ptr() as *const __m256i;
+    let zero = _mm256_setzero_si256();
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    // Quadwords [R; 8] [G; 8] [B; 8] [0; 8]: `l` holds pixels 0..8 in order and
+    // `h` pixels 15 down to 8, so byte `i` of `h` mirrors byte `i` of `l`.
+    let l = _mm256_permutevar8x32_epi32(
+        _mm256_shuffle_epi8(
+            _mm256_loadu_si256(src),
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1,
+            )),
+        ),
+        perm,
+    );
+    let h = _mm256_permutevar8x32_epi32(
+        _mm256_shuffle_epi8(
+            _mm256_permute4x64_epi64::<0b01_00_11_10>(_mm256_loadu_si256(src.add(1))),
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                12, 8, 4, 0, 13, 9, 5, 1, 14, 10, 6, 2, -1, -1, -1, -1,
+            )),
+        ),
+        perm,
+    );
+
+    let sad = |v: __m256i| _mm256_sad_epu8(v, zero);
+    // Subset 1 of a mirrored shape: one of each pixel pair.
+    let mirror = |m: i64| sad(_mm256_blendv_epi8(h, l, _mm256_set1_epi64x(m)));
+    let half = sad(h);
+    let tot = _mm256_add_epi32(sad(l), half);
+    // Two right columns, left column, bottom row, top row.
+    let right = sad(_mm256_blend_epi16::<0b1010_1010>(h, l));
+    let left = sad(_mm256_and_si256(
+        _mm256_blend_epi16::<0b1010_1010>(l, h),
+        _mm256_set1_epi32(0xFF00_00FFu32 as i32),
+    ));
+    let bottom = sad(_mm256_slli_epi64::<32>(h));
+    let top = sad(_mm256_slli_epi64::<32>(l));
+
+    // Words [R G] of four shapes in the low half, [B 0] of each in the high one.
+    let four = |a: __m256i, b: __m256i, c: __m256i, d: __m256i| {
+        _mm256_packus_epi32(_mm256_packus_epi32(a, b), _mm256_packus_epi32(c, d))
+    };
+    let t = _mm256_shuffle_epi8(tot, _mm256_set1_epi32(0x0908_0100));
+    // Squared distance per shape, summed over the channels.
+    let norm = |v: __m256i| {
+        let d = _mm256_sub_epi16(v, t);
+        let m = _mm256_madd_epi16(d, d);
+        _mm_add_epi32(_mm256_castsi256_si128(m), _mm256_extracti128_si256::<1>(m))
+    };
+    let a = four(
+        half,
+        mirror(MIRROR[0]),
+        mirror(MIRROR[1]),
+        mirror(MIRROR[2]),
+    );
+    let even = norm(_mm256_add_epi16(a, a));
+    let b = four(right, left, bottom, top);
+    let uneven = norm(_mm256_mullo_epi16(
+        b,
+        _mm256_setr_epi16(2, 2, 4, 4, 4, 4, 4, 4, 2, 2, 4, 4, 4, 4, 4, 4),
+    ));
+
+    let sqr = |v: __m256i| _mm256_madd_epi16(v, v);
+    let sq = _mm256_add_epi32(
+        _mm256_add_epi32(
+            sqr(_mm256_unpacklo_epi8(l, zero)),
+            sqr(_mm256_unpacklo_epi8(h, zero)),
+        ),
+        sqr(_mm256_cvtepu8_epi16(_mm_unpackhi_epi64(
+            _mm256_castsi256_si128(l),
+            _mm256_castsi256_si128(h),
+        ))),
+    );
+    let z = _mm256_sub_epi32(_mm256_slli_epi32::<4>(sq), _mm256_madd_epi16(tot, tot));
+    let z = _mm_add_epi32(_mm256_castsi256_si128(z), _mm256_extracti128_si256::<1>(z));
+    let z = _mm_hadd_epi32(z, z);
+    let z = _mm_sub_epi32(_mm_hadd_epi32(z, z), _mm_set1_epi32(8 * limit));
+    // All terms stay below 2^29, three times `z` included.
+    let open = _mm_or_si128(
+        _mm_cmpgt_epi32(even, z),
+        _mm_cmpgt_epi32(uneven, _mm_mullo_epi32(z, _mm_setr_epi32(1, 3, 3, 3))),
+    );
+    _mm_movemask_epi8(open) == 0
+}
+
 /// Twin of `shape_bounds_scalar`: all eight shapes scored from one transpose.
 pub(in super::super) fn shape_bounds_avx2(pixels: &[[u8; 4]; 16], limit: i32) -> ([i32; 8], u32) {
     debug_assert!(has_avx2());
@@ -766,6 +890,52 @@ mod tests {
             let b = b[case as usize % 8] as i64 * 2;
             check(&px, b);
             check(&px, b + 1);
+        }
+    }
+
+    /// Sixteen times the exact SSE of every shape, and the gate taken from it.
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn shapes_closed_matches_exact_gate() {
+        if !has_avx2() {
+            return;
+        }
+        let mut next = rng(0x2b7e_1516_28ae_d2a6);
+        let check = |px: &[[u8; 4]; 16]| {
+            let sse = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| {
+                let m = &MEMBERS[k];
+                let (mut sq, mut sub) = (0i64, 0i64);
+                for s in 0..2 {
+                    for c in 0..3 {
+                        let v = m.idx[s][..m.n[s]].iter().map(|&i| px[i][c] as i64);
+                        sq += v.clone().map(|x| x * x).sum::<i64>();
+                        sub += v.sum::<i64>().pow(2) * 48 / m.n[s] as i64;
+                    }
+                }
+                48 * sq - sub
+            });
+            // Closed while `48 * limit <= 2 * sse` for every shape.
+            let edge = sse.iter().min().unwrap() * 2 / 48;
+            for limit in [0, edge - 1, edge, edge + 1, edge + 9, 1024, i64::MAX] {
+                let limit = limit.max(0);
+                let closed = shapes_closed_avx2(px, limit);
+                assert_eq!(closed, limit <= edge, "{px:?} limit {limit}");
+                let open = shape_bounds_scalar(px, limit).1;
+                assert!(!closed || open == 0, "{px:?} limit {limit}");
+            }
+        };
+        check(&[[0; 4]; 16]);
+        check(&[[255; 4]; 16]);
+        for case in 0..200_000u32 {
+            check(&block(case, &mut next));
+        }
+        for bits in 0..=u16::MAX {
+            check(
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map(|i| {
+                    let v = if (bits >> i) & 1 == 1 { 255 } else { 0 };
+                    [v, v, v, 0]
+                }),
+            );
         }
     }
 
