@@ -296,12 +296,13 @@ pub(crate) fn n8(x: u8) -> f32 {
     (x as f32 * 3.0) * (1.0 / 765.0)
 }
 
+pub(super) const N16_C0: f32 = 1.0 / 65536.0;
+pub(super) const N16_C1: f32 = (1.0 + 65536.0) / 65536.0 / 65536.0 / 65536.0;
+
 #[inline(always)]
 fn n16(x: u16) -> f32 {
-    const C0: f32 = 1.0 / 65536.0;
-    const C1: f32 = (1.0 + 65536.0) / 65536.0 / 65536.0 / 65536.0;
     let t = x as f32;
-    (t * C0) + (t * C1)
+    (t * N16_C0) + (t * N16_C1)
 }
 
 /// Lane form inlined in the `Rgb10A2` arm; kept as the tested definition.
@@ -365,6 +366,16 @@ fn small_float(bits: u32, mantissa_bits: u32) -> f32 {
 /// compiler vectorises).
 #[inline]
 pub(crate) fn widen_u8(src: &[u8], dst: &mut [f32]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let (src, dst) = {
+        let done = super::simd_f32::widen_u8(src, dst);
+        (&src[done..], &mut dst[done..])
+    };
+    widen_u8_scalar(src, dst);
+}
+
+#[inline]
+fn widen_u8_scalar(src: &[u8], dst: &mut [f32]) {
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = n8(s);
     }
@@ -467,7 +478,7 @@ pub(super) fn convert_row_scalar(fmt: PlainFormat, src: &[u8], dst: &mut [f32], 
                 *d = sn16(s);
             }
         }
-        P::Rgba8Un => widen_u8(src, dst),
+        P::Rgba8Un => widen_u8_scalar(src, dst),
         P::Rgba8Sn => {
             for (d, &s) in dst.iter_mut().zip(src) {
                 *d = sn8(s);

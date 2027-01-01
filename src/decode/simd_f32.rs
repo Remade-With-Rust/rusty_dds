@@ -6,7 +6,7 @@
 //! rounds once where the scalar code rounds twice.
 
 use super::bc6h::half_to_f32;
-use super::float::PlainFormat;
+use super::float::{PlainFormat, N16_C0, N16_C1};
 use super::simd::{has_avx2, has_f16c};
 use core::arch::x86_64::*;
 
@@ -265,15 +265,22 @@ pub(super) fn bc45(
 /// How the stored values of a [`dense`] run become `f32`.
 const HALF: u8 = 0;
 const FLOAT: u8 = 1;
+const UN8: u8 = 2;
+const SN8: u8 = 3;
+const UN16: u8 = 4;
+const SN16: u8 = 5;
 
 const fn value_bytes(kind: u8) -> usize {
     match kind {
-        HALF => 2,
+        UN8 | SN8 => 1,
+        HALF | UN16 | SN16 => 2,
         _ => 4,
     }
 }
 
-/// Eight consecutive stored values.
+/// Eight consecutive stored values, by the same operations as the scalar
+/// `n8`, `n16`, `sn8` and `sn16`. SNORM clamps after the divide instead of
+/// before it: only the most negative code is below -1, and both give -1.0.
 ///
 /// # Safety
 ///
@@ -283,6 +290,27 @@ const fn value_bytes(kind: u8) -> usize {
 unsafe fn load8<const KIND: u8>(p: *const u8) -> __m256 {
     match KIND {
         HALF => _mm256_cvtph_ps(_mm_loadu_si128(p.cast())),
+        UN8 => {
+            let v = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast())));
+            _mm256_mul_ps(_mm256_mul_ps(v, _mm256_set1_ps(3.0)), _mm256_set1_ps(K8))
+        }
+        SN8 => {
+            let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p.cast())));
+            let v = _mm256_div_ps(v, _mm256_set1_ps(127.0));
+            _mm256_max_ps(v, _mm256_set1_ps(-1.0))
+        }
+        UN16 => {
+            let v = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast())));
+            _mm256_add_ps(
+                _mm256_mul_ps(v, _mm256_set1_ps(N16_C0)),
+                _mm256_mul_ps(v, _mm256_set1_ps(N16_C1)),
+            )
+        }
+        SN16 => {
+            let v = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast())));
+            let v = _mm256_div_ps(v, _mm256_set1_ps(32767.0));
+            _mm256_max_ps(v, _mm256_set1_ps(-1.0))
+        }
         _ => _mm256_loadu_ps(p.cast()),
     }
 }
@@ -439,9 +467,245 @@ unsafe fn rg11b10f(src: *const u8, n: usize, dst: *mut f32) {
     }
 }
 
+// ---- packed UNORM rows ----------------------------------------------------
+
+/// A UNORM layout whose channels are bit fields or reordered bytes.
+///
+/// Each output lane picks the bytes its field lies in, keeps the field where it
+/// is (`and`) and multiplies twice. A field left `s` bits up is the value times
+/// `2^s` and `k1` carries the `2^-s`; a power of two moves only the exponent, so
+/// the one rounding is that of `n8`, `n10`, `n6`, `n5` and `n4`.
+struct Packed {
+    /// Byte selectors for pixels 0 to 3, sixteen each.
+    sel: [i8; 64],
+    and: [u32; 4],
+    k0: [f32; 4],
+    k1: [f32; 4],
+}
+
+/// Selector entry for a zero byte.
+const Z: i8 = -1;
+/// Selector entry for byte 15 of the source register, which the `OPAQUE` runs
+/// set to 255: no layout that needs it stores anything there. It widens to
+/// exactly 1.0 like any other byte.
+const FF: i8 = 64;
+
+/// One pixel's selector, offset for each of four pixels of `bpp` bytes.
+const fn sel4(px: [i8; 16], bpp: i8) -> [i8; 64] {
+    let mut out = [Z; 64];
+    let mut i = 0;
+    while i < 64 {
+        out[i] = match px[i % 16] {
+            Z => Z,
+            FF => 15,
+            v => v + (i / 16) as i8 * bpp,
+        };
+        i += 1;
+    }
+    out
+}
+
+/// Four whole-byte channels, by source byte.
+const fn sel_bytes(r: i8, g: i8, b: i8, a: i8, bpp: i8) -> [i8; 64] {
+    sel4([r, Z, Z, Z, g, Z, Z, Z, b, Z, Z, Z, a, Z, Z, Z], bpp)
+}
+
+/// A 16-bit word in the three colour lanes, `a0`/`a1` in the alpha lane.
+const fn sel_word(a0: i8, a1: i8) -> [i8; 64] {
+    sel4([0, 1, Z, Z, 0, 1, Z, Z, 0, 1, Z, Z, a0, a1, Z, Z], 2)
+}
+
+const K8: f32 = 1.0 / 765.0;
+const K10: f32 = 1.0 / (1023.0 * 85.0);
+const K6: f32 = 1.0 / (63.0 * 5.0);
+const K5: f32 = 1.0 / (31.0 * 3.0);
+const K4: f32 = 1.0 / (15.0 * 3.0);
+
+const fn bytes8(sel: [i8; 64]) -> Packed {
+    Packed {
+        sel,
+        and: [0xff; 4],
+        k0: [3.0; 4],
+        k1: [K8; 4],
+    }
+}
+
+static BGRA8: Packed = bytes8(sel_bytes(2, 1, 0, 3, 4));
+static BGRX8: Packed = bytes8(sel_bytes(2, 1, 0, FF, 4));
+static RGBX8: Packed = bytes8(sel_bytes(0, 1, 2, FF, 4));
+static BGR8: Packed = bytes8(sel_bytes(2, 1, 0, FF, 3));
+static A8: Packed = bytes8(sel_bytes(Z, Z, Z, 0, 1));
+static A8L8: Packed = bytes8(sel_bytes(0, 0, 0, 1, 2));
+
+// The ten-bit fields end at bit 29, so the signed conversion sees no sign bit;
+// the two alpha bits would, hence their byte on its own.
+static RGB10A2: Packed = Packed {
+    sel: sel4([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 3, Z, Z, Z], 4),
+    and: [0x3ff, 0x3ff << 10, 0x3ff << 20, 0xc0],
+    k0: [85.0, 85.0, 85.0, 1.0],
+    k1: [K10, K10 / 1024.0, K10 / 1048576.0, 1.0 / 3.0 / 64.0],
+};
+static BGR10A2: Packed = Packed {
+    sel: sel4([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 3, Z, Z, Z], 4),
+    and: [0x3ff << 20, 0x3ff << 10, 0x3ff, 0xc0],
+    k0: [85.0, 85.0, 85.0, 1.0],
+    k1: [K10 / 1048576.0, K10 / 1024.0, K10, 1.0 / 3.0 / 64.0],
+};
+static B5G6R5: Packed = Packed {
+    sel: sel_word(FF, Z),
+    and: [0xf800, 0x07e0, 0x001f, 0xff],
+    k0: [3.0, 5.0, 3.0, 3.0],
+    k1: [K5 / 2048.0, K6 / 32.0, K5, K8],
+};
+static B5G5R5A1: Packed = Packed {
+    sel: sel_word(0, 1),
+    and: [0x7c00, 0x03e0, 0x001f, 0x8000],
+    k0: [3.0, 3.0, 3.0, 1.0],
+    k1: [K5 / 1024.0, K5 / 32.0, K5, 1.0 / 32768.0],
+};
+static B5G5R5X1: Packed = Packed {
+    sel: sel_word(FF, Z),
+    and: [0x7c00, 0x03e0, 0x001f, 0xff],
+    k0: [3.0; 4],
+    k1: [K5 / 1024.0, K5 / 32.0, K5, K8],
+};
+static B4G4R4A4: Packed = Packed {
+    sel: sel_word(0, 1),
+    and: [0x0f00, 0x00f0, 0x000f, 0xf000],
+    k0: [3.0; 4],
+    k1: [K4 / 256.0, K4 / 16.0, K4, K4 / 4096.0],
+};
+static B4G4R4X4: Packed = Packed {
+    sel: sel_word(FF, Z),
+    and: [0x0f00, 0x00f0, 0x000f, 0xff],
+    k0: [3.0; 4],
+    k1: [K4 / 256.0, K4 / 16.0, K4, K8],
+};
+static A4L4: Packed = Packed {
+    sel: sel_bytes(0, 0, 0, 0, 1),
+    and: [0x0f, 0x0f, 0x0f, 0xf0],
+    k0: [3.0; 4],
+    k1: [K4, K4, K4, K4 / 16.0],
+};
+
+/// Run a [`Packed`] layout of `BPP` bytes per pixel, four pixels at a time,
+/// overlapping at the end like [`dense`]. `FIELDS` is false when every channel
+/// is a whole byte, which the selector alone isolates. Returns how many pixels
+/// were written.
+///
+/// # Safety
+///
+/// AVX2, `src` and `dst` valid for `n` pixels.
+#[target_feature(enable = "avx2")]
+unsafe fn packed<const BPP: usize, const FIELDS: bool, const OPAQUE: bool>(
+    t: &Packed,
+    src: *const u8,
+    n: usize,
+    dst: *mut f32,
+) -> usize {
+    // A three-byte layout loads sixteen bytes for twelve: stop two pixels short.
+    let n = if BPP == 3 { n.saturating_sub(2) } else { n };
+    if n < 4 {
+        return 0;
+    }
+    let s0 = _mm256_loadu_si256(t.sel.as_ptr().cast());
+    let s1 = _mm256_loadu_si256(t.sel.as_ptr().add(32).cast());
+    let and = _mm256_broadcastsi128_si256(_mm_loadu_si128(t.and.as_ptr().cast()));
+    let k0 = _mm256_broadcast_ps(&_mm_loadu_ps(t.k0.as_ptr()));
+    let k1 = _mm256_broadcast_ps(&_mm_loadu_ps(t.k1.as_ptr()));
+    let last = _mm256_setr_epi32(
+        0,
+        0,
+        0,
+        0xff00_0000u32 as i32,
+        0,
+        0,
+        0,
+        0xff00_0000u32 as i32,
+    );
+    let mut i = 0;
+    while i < n {
+        i = i.min(n - 4);
+        let p = src.add(i * BPP);
+        let mut v = match BPP {
+            1 => _mm256_set1_epi32(p.cast::<i32>().read_unaligned()),
+            2 => _mm256_set1_epi64x(p.cast::<i64>().read_unaligned()),
+            _ => _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast())),
+        };
+        if OPAQUE {
+            v = _mm256_or_si256(v, last);
+        }
+        let d = dst.add(i * 4);
+        for (k, s) in [s0, s1].into_iter().enumerate() {
+            let mut x = _mm256_shuffle_epi8(v, s);
+            if FIELDS {
+                x = _mm256_and_si256(x, and);
+            }
+            let x = _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(x), k0), k1);
+            _mm256_storeu_ps(d.add(k * 8), x);
+        }
+        i += 4;
+    }
+    n
+}
+
+/// R9G9B9E5, eight pixels at a time, overlapping at the end like [`dense`].
+///
+/// The scale is a power of two in every channel, so each product is exact. Green
+/// stays nine bits up and its scale's exponent is nine lower (at least 94, still
+/// a normal float).
+///
+/// # Safety
+///
+/// AVX2, `n >= 8`, `src` and `dst` valid for `n` pixels.
+#[target_feature(enable = "avx2")]
+unsafe fn rgb9e5(src: *const u8, n: usize, dst: *mut f32) {
+    let order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    let m = _mm256_set1_epi32(0x1ff);
+    let one = _mm256_set1_ps(1.0);
+    let mut i = 0;
+    while i < n {
+        i = i.min(n - 8);
+        let v = _mm256_loadu_si256(src.add(i * 4).cast());
+        let v = _mm256_permutevar8x32_epi32(v, order);
+        let e = _mm256_add_epi32(_mm256_srli_epi32::<27>(v), _mm256_set1_epi32(103));
+        let e = _mm256_slli_epi32::<23>(e);
+        let eg = _mm256_sub_epi32(e, _mm256_set1_epi32(9 << 23));
+        let scale = _mm256_castsi256_ps(e);
+        let r = _mm256_cvtepi32_ps(_mm256_and_si256(v, m));
+        let g = _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(0x1ff << 9)));
+        let b = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<18>(v), m));
+        let r = _mm256_mul_ps(r, scale);
+        let g = _mm256_mul_ps(g, _mm256_castsi256_ps(eg));
+        let b = _mm256_mul_ps(b, scale);
+        let rg0 = _mm256_castps_pd(_mm256_unpacklo_ps(r, g));
+        let rg1 = _mm256_castps_pd(_mm256_unpackhi_ps(r, g));
+        let ba0 = _mm256_castps_pd(_mm256_unpacklo_ps(b, one));
+        let ba1 = _mm256_castps_pd(_mm256_unpackhi_ps(b, one));
+        let d = dst.add(i * 4);
+        _mm256_storeu_ps(d, _mm256_castpd_ps(_mm256_unpacklo_pd(rg0, ba0)));
+        _mm256_storeu_ps(d.add(8), _mm256_castpd_ps(_mm256_unpackhi_pd(rg0, ba0)));
+        _mm256_storeu_ps(d.add(16), _mm256_castpd_ps(_mm256_unpacklo_pd(rg1, ba1)));
+        _mm256_storeu_ps(d.add(24), _mm256_castpd_ps(_mm256_unpackhi_pd(rg1, ba1)));
+        i += 8;
+    }
+}
+
+/// [`super::float::widen_u8`] over whole pixels; returns how many bytes were
+/// widened, zero when the CPU lacks AVX2 or F16C.
+pub(super) fn widen_u8(src: &[u8], dst: &mut [f32]) -> usize {
+    let n = src.len().min(dst.len()) / 4;
+    convert_row(
+        PlainFormat::Rgba8Un,
+        &src[..n * 4],
+        &mut dst[..n * 4],
+        false,
+    ) * 4
+}
+
 /// Convert the leading pixels of a run and return how many were written; the
-/// caller's scalar loop takes the rest. Zero when the CPU lacks AVX2 or F16C,
-/// the run is shorter than one group, or the format has no kernel.
+/// caller's scalar loop takes the rest. Zero when the CPU lacks AVX2 or F16C
+/// or the run is shorter than one group.
 pub(super) fn convert_row(fmt: PlainFormat, src: &[u8], dst: &mut [f32], grey: bool) -> usize {
     use PlainFormat as P;
     let n = dst.len() / 4;
@@ -456,6 +720,12 @@ pub(super) fn convert_row(fmt: PlainFormat, src: &[u8], dst: &mut [f32], grey: b
                 0..=15 => return 0,
                 _ if grey => dense::<$kind, 1, true>(s, n, d),
                 _ => dense::<$kind, 1, false>(s, n, d),
+            }
+        };
+        ($kind:ident, grey) => {
+            match n {
+                0..=15 => return 0,
+                _ => dense::<$kind, 1, true>(s, n, d),
             }
         };
         ($kind:ident, $ch:literal) => {
@@ -476,7 +746,37 @@ pub(super) fn convert_row(fmt: PlainFormat, src: &[u8], dst: &mut [f32], grey: b
             P::R32F => dense!(FLOAT, 1),
             P::Rgb32F => return rgb32f(s, n, d),
             P::Rg11B10F if n >= 4 => rg11b10f(s, n, d),
-            _ => return 0,
+            P::Rgba8Un => dense!(UN8, 4),
+            P::Rg8Un => dense!(UN8, 2),
+            P::R8Un => dense!(UN8, 1),
+            P::L8 => dense!(UN8, grey),
+            P::Rgba8Sn => dense!(SN8, 4),
+            P::Rg8Sn => dense!(SN8, 2),
+            P::R8Sn => dense!(SN8, 1),
+            P::Rgba16Un => dense!(UN16, 4),
+            P::Rg16Un => dense!(UN16, 2),
+            P::R16Un => dense!(UN16, 1),
+            P::L16 => dense!(UN16, grey),
+            P::Rgba16Sn => dense!(SN16, 4),
+            P::Rg16Sn => dense!(SN16, 2),
+            P::R16Sn => dense!(SN16, 1),
+            P::Bgra8 => return packed::<4, false, false>(&BGRA8, s, n, d),
+            P::Bgrx8 => return packed::<4, false, true>(&BGRX8, s, n, d),
+            P::Rgbx8 => return packed::<4, false, true>(&RGBX8, s, n, d),
+            P::Bgr8 => return packed::<3, false, true>(&BGR8, s, n, d),
+            P::A8Un => return packed::<1, false, false>(&A8, s, n, d),
+            P::A8L8 => return packed::<2, false, false>(&A8L8, s, n, d),
+            P::Rgb10A2 => return packed::<4, true, false>(&RGB10A2, s, n, d),
+            P::Bgr10A2 => return packed::<4, true, false>(&BGR10A2, s, n, d),
+            P::B5G6R5 => return packed::<2, true, true>(&B5G6R5, s, n, d),
+            P::B5G5R5A1 => return packed::<2, true, false>(&B5G5R5A1, s, n, d),
+            P::B5G5R5X1 => return packed::<2, true, true>(&B5G5R5X1, s, n, d),
+            P::B4G4R4A4 => return packed::<2, true, false>(&B4G4R4A4, s, n, d),
+            P::B4G4R4X4 => return packed::<2, true, true>(&B4G4R4X4, s, n, d),
+            P::A4L4 => return packed::<1, true, false>(&A4L4, s, n, d),
+            P::Rgb9E5 if n >= 8 => rgb9e5(s, n, d),
+            // `Rgba32F` is a memcpy already; the rest are runs too short.
+            P::Rgba32F | P::Rgb9E5 | P::Rg11B10F => return 0,
         }
     }
     n
@@ -640,6 +940,121 @@ mod tests {
             P::Rg11B10F,
         ] {
             check_lengths(fmt, &mut rng);
+        }
+    }
+
+    /// Every 16-bit source word, in every channel position it can take.
+    #[test]
+    fn words_match_scalar_exhaustively() {
+        use PlainFormat as P;
+        let all: Vec<u8> = (0..=u16::MAX).flat_map(|h| h.to_le_bytes()).collect();
+        for fmt in [
+            P::R16Un,
+            P::Rg16Un,
+            P::Rgba16Un,
+            P::L16,
+            P::R16Sn,
+            P::Rg16Sn,
+            P::Rgba16Sn,
+            P::B5G6R5,
+            P::B5G5R5A1,
+            P::B5G5R5X1,
+            P::B4G4R4A4,
+            P::B4G4R4X4,
+            P::Rg8Un,
+            P::Rg8Sn,
+            P::A8L8,
+            P::R8Un,
+            P::R8Sn,
+            P::L8,
+            P::A8Un,
+            P::A4L4,
+            P::Rgba8Un,
+            P::Rgba8Sn,
+            P::Bgra8,
+            P::Bgrx8,
+            P::Rgbx8,
+            P::Bgr8,
+        ] {
+            check_row(fmt, &all, all.len() / fmt.bytes_per_pixel());
+            // Shifted by one value, so each also meets the other lanes.
+            check_row(fmt, &all[2..], (all.len() - 2) / fmt.bytes_per_pixel());
+        }
+    }
+
+    /// Every ten-bit field, and every mantissa with every shared exponent,
+    /// against changing neighbours.
+    #[test]
+    fn packed_dwords_match_scalar_for_every_field_value() {
+        use PlainFormat as P;
+        let mut rng = Rng(5);
+        let mut b = Vec::new();
+        for x in 0..1024u32 {
+            for other in [0u32, 0xffff_ffff, rng.next() as u32] {
+                for at in [0, 10, 20] {
+                    let v = (other & !(0x3ff << at)) | (x << at);
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        check_row(P::Rgb10A2, &b, b.len() / 4);
+        check_row(P::Bgr10A2, &b, b.len() / 4);
+        b.clear();
+        for e in 0..32u32 {
+            for x in 0..512u32 {
+                let (g, r) = (x ^ 0x155, rng.next() as u32 & 0x1ff);
+                for (r, g, c) in [(x, g, r), (g, r, x), (r, x, g)] {
+                    b.extend_from_slice(&(r | (g << 9) | (c << 18) | (e << 27)).to_le_bytes());
+                }
+            }
+        }
+        check_row(P::Rgb9E5, &b, b.len() / 4);
+    }
+
+    #[test]
+    fn fixed_point_rows_match_scalar_at_every_length() {
+        use PlainFormat as P;
+        let mut rng = Rng(9);
+        for fmt in [
+            P::Rgba16Un,
+            P::Rg16Un,
+            P::R16Un,
+            P::Rgba16Sn,
+            P::Rg16Sn,
+            P::R16Sn,
+            P::Rgba8Un,
+            P::Rgba8Sn,
+            P::Bgra8,
+            P::Bgrx8,
+            P::Rgbx8,
+            P::Bgr8,
+            P::Rg8Un,
+            P::Rg8Sn,
+            P::R8Un,
+            P::R8Sn,
+            P::A8Un,
+            P::Rgb10A2,
+            P::Bgr10A2,
+            P::Rgb9E5,
+            P::B5G6R5,
+            P::B5G5R5A1,
+            P::B5G5R5X1,
+            P::B4G4R4A4,
+            P::B4G4R4X4,
+            P::L8,
+            P::L16,
+            P::A8L8,
+            P::A4L4,
+        ] {
+            check_lengths(fmt, &mut rng);
+        }
+        // `widen_u8` also takes lengths that are not whole pixels.
+        for n in 0..=40usize {
+            let src = rng.bytes(n);
+            let mut got = vec![-9f32; n];
+            float::widen_u8(&src, &mut got);
+            let want: Vec<f32> = src.iter().map(|&x| float::n8(x)).collect();
+            assert_eq!(bits(&want), bits(&got), "widen_u8 n={n}");
         }
     }
 }
