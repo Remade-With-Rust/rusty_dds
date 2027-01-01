@@ -43,7 +43,7 @@ pub(crate) fn f32_to_half_uf16(v: f32) -> u16 {
 }
 
 #[inline]
-fn unquantize10(q: i32) -> i32 {
+pub(super) fn unquantize10(q: i32) -> i32 {
     if q == 0 {
         0
     } else if q == 1023 {
@@ -78,8 +78,7 @@ pub(super) fn quantize10_for_half(target_half: i32) -> i32 {
 }
 
 /// Unquantized endpoints as `[qw r, g, b, 0, qx r, g, b, 0]`.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-#[inline]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 pub(super) fn unquantize_pair(qw: [i32; 3], qx: [i32; 3]) -> [u16; 8] {
     let u = |q: i32| unquantize10(q) as u16;
     let (w, x) = (qw.map(u), qx.map(u));

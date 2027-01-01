@@ -11,7 +11,7 @@ use std::arch::x86_64::*;
 
 #[cfg(test)]
 use super::bc6h::Halves;
-use super::bc6h::{gather_clamped, pack_block, unquantize_pair, W4};
+use super::bc6h::{gather_clamped, pack_block, W4};
 
 /// `(64 - w, w)` for the sixteen palette weights, as `madd` operand pairs.
 static W4_PAIRS: [i16; 32] = {
@@ -66,7 +66,7 @@ pub(super) unsafe fn encode_slice_avx2(rgba: &[f32], w: usize, h: usize, out: &m
 unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
     let (r, g, b, ends) = halves_lanes(p, stride);
     let px = [r, g, b];
-    let mut q = quantize_lanes(ends);
+    let (mut q, mut uq) = quantize_lanes(ends);
     // Equal extremes in r, g and b: one colour, all indices 0.
     if same_rgb(ends, _mm_unpackhi_epi64(ends, ends)) & 0x3F == 0x3F {
         let (qw, qx) = split(q);
@@ -80,10 +80,7 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
     let mut cand = q;
     let (mut idx, mut err) = (_mm256_setzero_si256(), i64::MAX);
     loop {
-        let (qw, qx) = split(cand);
-        let uq = unquantize_pair(qw, qx);
-        let pal = palette_lanes(_mm_loadu_si128(uq.as_ptr() as *const __m128i));
-        let (mut ci, e) = fit_lanes(px, pal);
+        let (mut ci, e) = fit_lanes(px, palette_lanes(uq));
         if e >= err {
             break;
         }
@@ -102,7 +99,7 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
         let Some(t) = solve_lanes(px, idx) else {
             break;
         };
-        cand = quantize_lanes(t);
+        (cand, uq) = quantize_lanes(t);
         if same_rgb(cand, q) == 0x3F3F || same_rgb(cand, swap(q)) == 0x3F3F {
             break;
         }
@@ -140,7 +137,8 @@ unsafe fn split(q: __m128i) -> ([i32; 3], [i32; 3]) {
     ([a, b, c], [d, e, f])
 }
 
-/// `super::bc6h::quantize10_for_half` on eight `u16` targets.
+/// `super::bc6h::quantize10_for_half` on eight `u16` targets; returns the
+/// quantized endpoints and their unquantized values.
 ///
 /// # Exactness
 ///
@@ -149,19 +147,29 @@ unsafe fn split(q: __m128i) -> ([i32; 3], [i32; 3]) {
 /// negative, fails `> 23` and becomes 0, which is the scalar's result for
 /// everything above 31805.
 ///
+/// `unquantize10` is `q * 64 + 32` away from the pins, and the masks that set
+/// the pins are at hand here: the top one saturates the lane to 0xFFFF, the
+/// bottom one clears it.
+///
 /// # Safety
 ///
 /// AVX2.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn quantize_lanes(t: __m128i) -> __m128i {
+unsafe fn quantize_lanes(t: __m128i) -> (__m128i, __m128i) {
     let q = _mm_srli_epi16(_mm_mulhi_epu16(t, _mm_set1_epi16(33826u16 as i16)), 4);
     let q = _mm_max_epi16(q, _mm_set1_epi16(1));
     let q = _mm_min_epi16(q, _mm_set1_epi16(1022));
+    let top = _mm_cmpgt_epi16(t, _mm_set1_epi16(31720));
+    let live = _mm_andnot_si128(
+        _mm_cmpgt_epi16(t, _mm_set1_epi16(31805)),
+        _mm_cmpgt_epi16(t, _mm_set1_epi16(23)),
+    );
+    let uq = _mm_or_si128(_mm_slli_epi16(q, 6), _mm_set1_epi16(32));
+    let uq = _mm_or_si128(uq, top);
     // 1022 - (-1): the top pin.
-    let q = _mm_sub_epi16(q, _mm_cmpgt_epi16(t, _mm_set1_epi16(31720)));
-    let q = _mm_and_si128(q, _mm_cmpgt_epi16(t, _mm_set1_epi16(23)));
-    _mm_andnot_si128(_mm_cmpgt_epi16(t, _mm_set1_epi16(31805)), q)
+    let q = _mm_sub_epi16(q, top);
+    (_mm_and_si128(q, live), _mm_and_si128(uq, live))
 }
 
 /// Sixteen RGBA f32 pixels, rows `stride` floats apart, to UF16 half bits:
@@ -647,13 +655,15 @@ mod oracle {
         }
         for t in 0..=u16::MAX {
             let v: [u16; 8] = std::array::from_fn(|i| t.wrapping_add(i as u16 * 7919));
-            let mut got = [0u16; 8];
-            // SAFETY: AVX2 checked above; both arrays hold one register.
+            let mut got = [[0u16; 8]; 2];
+            // SAFETY: AVX2 checked above; each array holds one register.
             unsafe {
-                let q = quantize_lanes(_mm_loadu_si128(v.as_ptr() as *const __m128i));
-                _mm_storeu_si128(got.as_mut_ptr() as *mut __m128i, q);
+                let (q, uq) = quantize_lanes(_mm_loadu_si128(v.as_ptr() as *const __m128i));
+                _mm_storeu_si128(got[0].as_mut_ptr() as *mut __m128i, q);
+                _mm_storeu_si128(got[1].as_mut_ptr() as *mut __m128i, uq);
             }
-            let want = v.map(|t| bc6h::quantize10_for_half(t as i32) as u16);
+            let q = v.map(|t| bc6h::quantize10_for_half(t as i32));
+            let want = [q.map(|q| q as u16), q.map(|q| bc6h::unquantize10(q) as u16)];
             assert_eq!(got, want, "{v:?}");
         }
     }
