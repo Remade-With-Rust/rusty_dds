@@ -68,7 +68,8 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
     let px = [r, g, b];
     let (mut q, mut uq) = quantize_lanes(ends);
     // Equal extremes in r, g and b: one colour, all indices 0.
-    if same_rgb(ends, _mm_unpackhi_epi64(ends, ends)) & 0x3F == 0x3F {
+    let same = _mm_cmpeq_epi16(ends, _mm_unpackhi_epi64(ends, ends));
+    if _mm_movemask_epi8(same) & 0x3F == 0x3F {
         let (qw, qx) = split(q);
         pack_block(qw, qx, &[0; 16], out);
         return;
@@ -100,7 +101,11 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
             break;
         };
         (cand, uq) = quantize_lanes(t);
-        if same_rgb(cand, q) == 0x3F3F || same_rgb(cand, swap(q)) == 0x3F3F {
+        // The pair just fitted again: its error is `err`, which is no strict
+        // improvement. Swapped ends would tie too, but a refit rarely turns
+        // the indices around, so those are left to the fit to reject.
+        let rgb = _mm_set1_epi64x(0x0000_FFFF_FFFF_FFFF);
+        if _mm_testz_si128(_mm_xor_si128(cand, q), rgb) != 0 {
             break;
         }
     }
@@ -117,14 +122,6 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
     );
     let (qw, qx) = split(q);
     pack_block(qw, qx, &bytes, out);
-}
-
-/// Byte mask of equal r, g, b lanes in each half; the unused fourth lanes are
-/// left out, so all equal is `0x3F3F`.
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn same_rgb(a: __m128i, b: __m128i) -> i32 {
-    _mm_movemask_epi8(_mm_cmpeq_epi16(a, b)) & 0x3F3F
 }
 
 /// An endpoint register as the two scalar triples.
