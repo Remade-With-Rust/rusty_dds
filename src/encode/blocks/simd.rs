@@ -863,7 +863,11 @@ unsafe fn alpha_fit_avx2_impl(palette: &[u8; 8], samples: &[u8; 16]) -> ([u8; 16
 /// endpoints, unquantized here). Returns the best `(c0, c1, err)`, seeded with
 /// `seed_err` so it only ever reports a **strictly** better candidate — same
 /// order and same strict `<` as the loop it replaces.
+///
+/// The encoder now runs `bc7::alpha_search_avx2`, which fuses this search with
+/// the scans on either side of it; this form stays as an oracle for the tests.
 #[cfg(target_arch = "x86_64")]
+#[cfg(test)]
 pub(super) fn alpha_nbhd_avx2<const N: usize>(
     alpha: &[u8; 16],
     s0: u8,
@@ -878,6 +882,7 @@ pub(super) fn alpha_nbhd_avx2<const N: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 unsafe fn alpha_nbhd_avx2_impl<const N: usize>(
     alpha: &[u8; 16],

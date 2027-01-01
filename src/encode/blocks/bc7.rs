@@ -193,23 +193,19 @@ pub(super) fn try_bc7_mode5(
     err_limit: i64,
 ) -> Option<([u8; 16], i64)> {
     // --- alpha half: 8-bit endpoints, 4-entry palette, own index set ---
-    let alpha: [u8; 16] = super::alpha::alpha_channel(pixels);
-    // Fifth and sixth copies of this reduction; see `simd::alpha_minmax_avx2`.
-    let (a0, a1) = super::alpha::sample_minmax(&alpha);
-    let (a_ep0, a_ep1, a_idx, a_err) = fit_alpha_mode5(&alpha, a1, a0);
-    // Colour error is non-negative, so this mode can no longer win: skip the
-    // whole colour search. Fires on 89% of blocks.
-    if a_err as i64 >= err_limit {
-        return None;
-    }
+    //
+    // Colour error is non-negative, so once alpha alone reaches the incumbent
+    // this mode can no longer win: skip the whole colour search. Fires on 89%
+    // of blocks.
+    let a = alpha_search::<4>(pixels, err_limit)?;
 
     // --- color half: 7-bit endpoints, RGB-only search (BC1-shaped) ---
     let c = color_search::<1>(pixels, seeds);
-    let err = c.err as i64 + a_err as i64;
+    let err = c.err as i64 + a.err as i64;
     if err >= err_limit {
         return None;
     }
-    Some((pack_bc7_mode5(rotation, &c, a_ep0, a_ep1, &a_idx), err))
+    Some((pack_bc7_mode5(rotation, &c, &a), err))
 }
 
 /// Mode 4, isb 0: 5-bit color endpoints + 2-bit color indices, 6-bit alpha
@@ -227,44 +223,10 @@ pub(super) fn try_bc7_mode4(
         return None;
     }
 
-    // Alpha half: 6-bit endpoints, 8-entry W3 palette, ±2 lattice window.
-    let alpha: [u8; 16] = super::alpha::alpha_channel(pixels);
-    let (lo, hi) = super::alpha::sample_minmax(&alpha);
-    let (mut a_ep0, mut a_ep1, mut a_idx, mut a_err) = score_alpha_mode4(&alpha, hi >> 2, lo >> 2);
-    if a_err > 0 {
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        let vectorised = simd::has_avx2();
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-        let vectorised = false;
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if vectorised {
-            let (q0, q1, e) = simd::alpha_nbhd_avx2::<8>(&alpha, hi >> 2, lo >> 2, 63, a_err);
-            if e < a_err {
-                (a_ep0, a_ep1, a_idx, a_err) = score_alpha_mode4(&alpha, q0, q1);
-            }
-        }
-        if !vectorised {
-            for d0 in -2i32..=2 {
-                for d1 in -2i32..=2 {
-                    if d0 == 0 && d1 == 0 {
-                        continue;
-                    }
-                    let q0 = ((hi >> 2) as i32 + d0).clamp(0, 63) as u8;
-                    let q1 = ((lo >> 2) as i32 + d1).clamp(0, 63) as u8;
-                    let cand = score_alpha_mode4(&alpha, q0, q1);
-                    if cand.3 < a_err {
-                        (a_ep0, a_ep1, a_idx, a_err) = cand;
-                    }
-                }
-            }
-        }
-    }
-
-    let err = c.err as i64 + a_err as i64;
-    if err >= err_limit {
-        return None;
-    }
-    Some((pack_bc7_mode4(&c, a_ep0, a_ep1, &a_idx), err))
+    // Alpha half: 6-bit endpoints, 8-entry W3 palette. What the colour half
+    // spent comes off the limit.
+    let a = alpha_search::<8>(pixels, err_limit - c.err as i64)?;
+    Some((pack_bc7_mode4(&c, &a), c.err as i64 + a.err as i64))
 }
 
 /// One evaluated mode-4/5 colour half.
@@ -401,57 +363,103 @@ fn fit_indices_rgb4_scalar(pixels: &[[u8; 4]; 16], pal: &[[u8; 3]; 4]) -> (u32, 
     (table, err)
 }
 
-/// Nearest of eight single-channel palette entries for sixteen samples.
-///
-/// The same scan BC4 and BC5 alpha run, so it reuses [`super::simd::alpha_fit_avx2`]
-/// and its oracle. That kernel compares `|p - s|` where this compares
-/// `(p - s)^2`; squaring is monotonic on non-negative values, so the argmin and
-/// the lowest-index tie-break are identical.
-#[inline]
-fn fit_indices_alpha8(alpha: &[u8; 16], pal: &[u8; 8]) -> ([u8; 16], i32) {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        return simd::alpha_fit_avx2(pal, alpha);
-    }
-    fit_indices_alpha8_scalar(alpha, pal)
+/// One evaluated mode-4/5 alpha half: endpoints as the block stores them (six
+/// bits in mode 4, eight in mode 5) and one index per byte, anchor rule applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AlphaFit {
+    pub(super) e0: u8,
+    pub(super) e1: u8,
+    pub(super) idx: [u8; 16],
+    pub(super) err: i32,
 }
 
-/// Kept OUT of line: the fallback arm of an AVX2 dispatch, never executed
-/// on a machine with AVX2, but inlined at the dispatch it lands in the hot
-/// body and interleaves with the code that does run.
+/// Alpha search of modes 4 and 5: the block's alpha range and every endpoint
+/// pair within two steps of it on either side. The range itself is the
+/// incumbent, and a neighbour needs a strictly smaller error.
+///
+/// `N` is the palette size and picks the mode: 8 entries with `W3` and 6-bit
+/// endpoints for mode 4, 4 entries with `W2` and 8-bit endpoints for mode 5.
+/// `None` when the best error is not below `err_limit`.
+pub(super) fn alpha_search<const N: usize>(
+    pixels: &[[u8; 4]; 16],
+    err_limit: i64,
+) -> Option<AlphaFit> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        // No alpha error exceeds 16 * 255^2, so a larger limit is no limit.
+        let limit = err_limit.min(i32::MAX as i64) as i32;
+        return simd::bc7::alpha_search_avx2::<N>(pixels, limit);
+    }
+    alpha_search_scalar::<N>(pixels, err_limit)
+}
+
+/// Kept OUT of line: the fallback arm of an AVX2 dispatch.
 #[cold]
 #[inline(never)]
-fn fit_indices_alpha8_scalar(alpha: &[u8; 16], pal: &[u8; 8]) -> ([u8; 16], i32) {
+pub(super) fn alpha_search_scalar<const N: usize>(
+    pixels: &[[u8; 4]; 16],
+    err_limit: i64,
+) -> Option<AlphaFit> {
+    let alpha = super::alpha::alpha_channel(pixels);
+    let (lo, hi) = super::alpha::sample_minmax(&alpha);
+    let (s0, s1, top) = if N == 8 {
+        (hi >> 2, lo >> 2, 63)
+    } else {
+        (hi, lo, 255)
+    };
+    let mut best = score_alpha::<N>(&alpha, s0, s1);
+    if best.err > 0 {
+        for d0 in -2i32..=2 {
+            for d1 in -2i32..=2 {
+                if d0 == 0 && d1 == 0 {
+                    continue;
+                }
+                let c0 = (s0 as i32 + d0).clamp(0, top) as u8;
+                let c1 = (s1 as i32 + d1).clamp(0, top) as u8;
+                let cand = score_alpha::<N>(&alpha, c0, c1);
+                if cand.err < best.err {
+                    best = cand;
+                }
+            }
+        }
+    }
+    if best.err as i64 >= err_limit {
+        return None;
+    }
+    Some(best)
+}
+
+/// Score one alpha endpoint pair; anchor constraint applied (the weights are
+/// symmetric, so swapping the ends and inverting the indices keeps the
+/// reconstruction). Strict `<`, so the lowest index wins a tie.
+pub(super) fn score_alpha<const N: usize>(alpha: &[u8; 16], e0: u8, e1: u8) -> AlphaFit {
+    let (weights, c0, c1): (&[u32], u8, u8) = if N == 8 {
+        (&W3, unquant6(e0), unquant6(e1))
+    } else {
+        (&W2, e0, e1)
+    };
     let mut idx = [0u8; 16];
     let mut err = 0i32;
-    for (i, &a) in alpha.iter().enumerate() {
-        let mut bi = 0u8;
+    for (slot, &a) in idx.iter_mut().zip(alpha) {
         let mut be = i32::MAX;
-        for (j, &p) in pal.iter().enumerate() {
+        for (k, &w) in weights.iter().enumerate() {
+            let p = ((64 - w) * c0 as u32 + w * c1 as u32 + 32) / 64;
             let d = (p as i32 - a as i32).pow(2);
             if d < be {
                 be = d;
-                bi = j as u8;
+                *slot = k as u8;
             }
         }
-        idx[i] = bi;
         err += be;
     }
-    (idx, err)
-}
-
-/// Nearest of *four* single-channel entries, via the eight-entry kernel.
-///
-/// Entries 4..8 are filled with entry 0. Under a strict `<` tie-break a later
-/// duplicate can never win, so those four candidates can never be selected and
-/// can never change the result — scanning eight is exactly scanning four. That
-/// buys mode 5's alpha the same vector kernel without a second one.
-#[inline]
-fn fit_indices_alpha4(alpha: &[u8; 16], pal: &[u8; 4]) -> ([u8; 16], i32) {
-    let pal8 = [
-        pal[0], pal[1], pal[2], pal[3], pal[0], pal[0], pal[0], pal[0],
-    ];
-    fit_indices_alpha8(alpha, &pal8)
+    let (mut e0, mut e1) = (e0, e1);
+    if idx[0] as usize >= N / 2 {
+        std::mem::swap(&mut e0, &mut e1);
+        for v in idx.iter_mut() {
+            *v = (N - 1) as u8 - *v;
+        }
+    }
+    AlphaFit { e0, e1, idx, err }
 }
 
 /// Fit the block's RGB to the palette of one quantized endpoint pair.
@@ -468,27 +476,7 @@ pub(super) fn fit_color<const SH: u32>(pixels: &[[u8; 4]; 16], q0: u32, q1: u32)
     ColorFit { q0, q1, table, err }.anchored()
 }
 
-/// Score one 6-bit alpha endpoint pair with the 8-entry W3 palette; anchor
-/// constraint applied (W3 symmetry keeps recon identical under swap+invert).
-pub(super) fn score_alpha_mode4(alpha: &[u8; 16], q0: u8, q1: u8) -> (u8, u8, [u8; 16], i32) {
-    let c0 = unquant6(q0);
-    let c1 = unquant6(q1);
-    let mut pal = [0u8; 8];
-    for (k, &w) in W3.iter().enumerate() {
-        pal[k] = (((64 - w) * c0 as u32 + w * c1 as u32 + 32) / 64) as u8;
-    }
-    let (mut idx, err) = fit_indices_alpha8(alpha, &pal);
-    let (mut r0, mut r1) = (q0, q1);
-    if idx[0] >= 4 {
-        std::mem::swap(&mut r0, &mut r1);
-        for v in idx.iter_mut() {
-            *v = 7 - *v;
-        }
-    }
-    (r0, r1, idx, err)
-}
-
-pub(super) fn pack_bc7_mode4(color: &ColorFit, a0: u8, a1: u8, a_idx: &[u8; 16]) -> [u8; 16] {
+pub(super) fn pack_bc7_mode4(color: &ColorFit, alpha: &AlphaFit) -> [u8; 16] {
     let mut bw = BitWriter::default();
     // Mode 4: four 0 bits then a 1.
     for _ in 0..4 {
@@ -501,12 +489,12 @@ pub(super) fn pack_bc7_mode4(color: &ColorFit, a0: u8, a1: u8, a_idx: &[u8; 16])
         bw.write_bits(color.q0 >> (8 * c), 5);
         bw.write_bits(color.q1 >> (8 * c), 5);
     }
-    bw.write_bits(a0 as u32, 6);
-    bw.write_bits(a1 as u32, 6);
+    bw.write_bits(alpha.e0 as u32, 6);
+    bw.write_bits(alpha.e1 as u32, 6);
     // The index table as it stands, less the anchor's high bit.
     bw.write_bits((color.table & 1) | ((color.table >> 2) << 1), 31);
-    bw.write_bits(a_idx[0] as u32, 2);
-    for &v in &a_idx[1..] {
+    bw.write_bits(alpha.idx[0] as u32, 2);
+    for &v in &alpha.idx[1..] {
         bw.write_bits(v as u32, 3);
     }
     bw.into_array()
@@ -551,63 +539,7 @@ pub(super) fn ls_endpoints_mode5_scalar(
     Some((e0, e1))
 }
 
-/// Mode-5 alpha half: exact 8-bit endpoints, 4-entry palette, ±2 endpoint
-/// window (2-bit indices quantize hard; the window recovers the lattice).
-pub(super) fn fit_alpha_mode5(alpha: &[u8; 16], hi: u8, lo: u8) -> (u8, u8, [u8; 16], i32) {
-    let (mut e0, mut e1, mut idx, mut err) = score_alpha_mode5(alpha, hi, lo);
-    if err > 0 && hi != lo {
-        // The whole 24-offset search in one crossing instead of 24 — see
-        // `simd::alpha_nbhd_avx2`. It reports only a strictly better candidate,
-        // in the same order, so the winner is the one the loop below would pick;
-        // re-scoring it scalar-ly recovers the indices and the anchor exactly.
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        if simd::has_avx2() {
-            let (c0, c1, e) = simd::alpha_nbhd_avx2::<4>(alpha, hi, lo, 255, err);
-            if e < err {
-                (e0, e1, idx, err) = score_alpha_mode5(alpha, c0, c1);
-            }
-            return (e0, e1, idx, err);
-        }
-        for d0 in -2i32..=2 {
-            for d1 in -2i32..=2 {
-                if d0 == 0 && d1 == 0 {
-                    continue;
-                }
-                let c0 = (hi as i32 + d0).clamp(0, 255) as u8;
-                let c1 = (lo as i32 + d1).clamp(0, 255) as u8;
-                let cand = score_alpha_mode5(alpha, c0, c1);
-                if cand.3 < err {
-                    (e0, e1, idx, err) = cand;
-                }
-            }
-        }
-    }
-    (e0, e1, idx, err)
-}
-
-pub(super) fn score_alpha_mode5(alpha: &[u8; 16], c0: u8, c1: u8) -> (u8, u8, [u8; 16], i32) {
-    let mut pal = [0u8; 4];
-    for (k, &w) in W2.iter().enumerate() {
-        pal[k] = (((64 - w) * c0 as u32 + w * c1 as u32 + 32) / 64) as u8;
-    }
-    let (mut idx, err) = fit_indices_alpha4(alpha, &pal);
-    let (mut r0, mut r1) = (c0, c1);
-    if idx[0] >= 2 {
-        std::mem::swap(&mut r0, &mut r1);
-        for v in idx.iter_mut() {
-            *v = 3 - *v;
-        }
-    }
-    (r0, r1, idx, err)
-}
-
-pub(super) fn pack_bc7_mode5(
-    rotation: u8,
-    color: &ColorFit,
-    a0: u8,
-    a1: u8,
-    a_idx: &[u8; 16],
-) -> [u8; 16] {
+pub(super) fn pack_bc7_mode5(rotation: u8, color: &ColorFit, alpha: &AlphaFit) -> [u8; 16] {
     let mut bw = BitWriter::default();
     // Mode 5: five 0 bits then a 1.
     for _ in 0..5 {
@@ -619,12 +551,12 @@ pub(super) fn pack_bc7_mode5(
         bw.write_bits(color.q0 >> (8 * c), 7);
         bw.write_bits(color.q1 >> (8 * c), 7);
     }
-    bw.write_bits(a0 as u32, 8);
-    bw.write_bits(a1 as u32, 8);
+    bw.write_bits(alpha.e0 as u32, 8);
+    bw.write_bits(alpha.e1 as u32, 8);
     // The index table as it stands, less the anchor's high bit.
     bw.write_bits((color.table & 1) | ((color.table >> 2) << 1), 31);
-    bw.write_bits(a_idx[0] as u32, 1);
-    for &v in &a_idx[1..] {
+    bw.write_bits(alpha.idx[0] as u32, 1);
+    for &v in &alpha.idx[1..] {
         bw.write_bits(v as u32, 2);
     }
     bw.into_array()

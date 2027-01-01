@@ -6,7 +6,9 @@
 use std::arch::x86_64::*;
 
 use super::has_avx2;
-use crate::encode::blocks::bc7::{pair_key, quantize_rgb, unquantize_rgb, ColorFit, ColorSeeds};
+use crate::encode::blocks::bc7::{
+    pair_key, quantize_rgb, unquant6, unquantize_rgb, AlphaFit, ColorFit, ColorSeeds,
+};
 
 /// Pixel held by each 32-bit lane after `hadd(madd(a), madd(b))`, for pixels
 /// 0..8 (first row) and 8..16 (second row).
@@ -411,9 +413,155 @@ unsafe fn ls_solve_weights(pixels: &[[u8; 4]; 16], w: __m128i) -> Option<(u32, u
     Some((e as u32, (e >> 32) as u32))
 }
 
+/// The mode-4 (`N` = 8) or mode-5 (`N` = 4) alpha search, from the block's
+/// pixels to the winner's anchored indices. Twin of `alpha_search_scalar`.
+pub(in crate::encode::blocks) fn alpha_search_avx2<const N: usize>(
+    pixels: &[[u8; 4]; 16],
+    err_limit: i32,
+) -> Option<AlphaFit> {
+    debug_assert!(has_avx2());
+    debug_assert!(N == 4 || N == 8);
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above); every load and
+    // store is unaligned and inside its fixed-size array.
+    unsafe { alpha_search_impl::<N>(pixels, err_limit) }
+}
+
+/// An endpoint as the palette sees it: mode 4 stores six bits of eight.
+#[inline]
+fn alpha_endpoint<const N: usize>(e: i32) -> i32 {
+    if N == 8 {
+        unquant6(e as u8) as i32
+    } else {
+        e
+    }
+}
+
+/// Nearest palette entry of each sample, as `distance * 8 + index` per 16-bit
+/// lane. `s8` holds the samples times 8. The index in the low bits keeps the
+/// lowest one on a tie, as the scalar's strict `<` does.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn alpha_keys<const N: usize>(s8: __m256i, u0: i32, u1: i32) -> __m256i {
+    let w = if N == 8 {
+        _mm_setr_epi16(0, 9, 18, 27, 37, 46, 55, 64)
+    } else {
+        _mm_setr_epi16(0, 21, 43, 64, 0, 0, 0, 0)
+    };
+    // `(64 * u0 + 32 + w * (u1 - u0)) >> 6`, never negative, then times 8.
+    let p = _mm_srli_epi16::<6>(_mm_add_epi16(
+        _mm_set1_epi16((64 * u0 + 32) as i16),
+        _mm_mullo_epi16(w, _mm_set1_epi16((u1 - u0) as i16)),
+    ));
+    let p = _mm256_broadcastsi128_si256(_mm_slli_epi16::<3>(p));
+    let mut best = _mm256_set1_epi16(i16::MAX);
+    for k in 0..N as i16 {
+        let pv = _mm256_shuffle_epi8(p, _mm256_set1_epi16(0x0100 + 0x0202 * k));
+        let d = _mm256_abs_epi16(_mm256_sub_epi16(pv, s8));
+        best = _mm256_min_epi16(best, _mm256_or_si256(d, _mm256_set1_epi16(k)));
+    }
+    best
+}
+
+/// Total of eight 32-bit lanes.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_epi32(v: __m256i) -> i32 {
+    let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let s = _mm_hadd_epi32(s, s);
+    _mm_cvtsi128_si32(_mm_hadd_epi32(s, s))
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn alpha_search_impl<const N: usize>(
+    pixels: &[[u8; 4]; 16],
+    err_limit: i32,
+) -> Option<AlphaFit> {
+    const W2: [i32; 4] = [0, 21, 43, 64];
+    const W3: [i32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+    let src = pixels.as_ptr() as *const u8;
+    // The alpha channel as sixteen 16-bit lanes in pixel order.
+    let ld =
+        |off: usize| _mm256_srli_epi32::<24>(_mm256_loadu_si256(src.add(off) as *const __m256i));
+    let sv = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(ld(0), ld(32)));
+
+    // `minpos` finds a minimum; the maximum is the minimum of the complement.
+    let (a, b) = (
+        _mm256_castsi256_si128(sv),
+        _mm256_extracti128_si256::<1>(sv),
+    );
+    let lo = _mm_cvtsi128_si32(_mm_minpos_epu16(_mm_min_epu16(a, b))) & 0xFF;
+    let hi = _mm_xor_si128(_mm_max_epu16(a, b), _mm_set1_epi16(-1));
+    let hi = !_mm_cvtsi128_si32(_mm_minpos_epu16(hi)) & 0xFF;
+    let (s0, s1, top) = if N == 8 {
+        (hi >> 2, lo >> 2, 63)
+    } else {
+        (hi, lo, 255)
+    };
+
+    let s8 = _mm256_slli_epi16::<3>(sv);
+    let mut keys = alpha_keys::<N>(s8, alpha_endpoint::<N>(s0), alpha_endpoint::<N>(s1));
+    let d = _mm256_srli_epi16::<3>(keys);
+    let seed_err = sum_epi32(_mm256_madd_epi16(d, d));
+    let (mut e0, mut e1, mut err) = (s0, s1, seed_err);
+
+    if seed_err > 0 {
+        // The error of a pair needs only each sample's smallest distance, so
+        // the indices wait until the winner is known. Endpoint VALUES are
+        // walked, because offsets that clamp together are one candidate.
+        for c0 in (s0 - 2).max(0)..=(s0 + 2).min(top) {
+            for c1 in (s1 - 2).max(0)..=(s1 + 2).min(top) {
+                if c0 == s0 && c1 == s1 {
+                    continue;
+                }
+                let (u0, u1) = (alpha_endpoint::<N>(c0), alpha_endpoint::<N>(c1));
+                let mut mn = _mm256_set1_epi16(i16::MAX);
+                for k in 0..N {
+                    let w = if N == 8 { W3[k] } else { W2[k] };
+                    let p = ((64 - w) * u0 + w * u1 + 32) >> 6;
+                    let d = _mm256_abs_epi16(_mm256_sub_epi16(_mm256_set1_epi16(p as i16), sv));
+                    mn = _mm256_min_epi16(mn, d);
+                }
+                let e = sum_epi32(_mm256_madd_epi16(mn, mn));
+                if e < err {
+                    (e0, e1, err) = (c0, c1, e);
+                }
+            }
+        }
+    }
+    if err >= err_limit {
+        return None;
+    }
+    if err < seed_err {
+        keys = alpha_keys::<N>(s8, alpha_endpoint::<N>(e0), alpha_endpoint::<N>(e1));
+    }
+
+    let mut ix = _mm256_and_si256(keys, _mm256_set1_epi16(7));
+    // Anchor rule: with the ends swapped, index `i` becomes `N - 1 - i`, which
+    // for these sizes is a flip of every index bit.
+    if (_mm_cvtsi128_si32(_mm256_castsi256_si128(ix)) & 7) as usize >= N / 2 {
+        ix = _mm256_xor_si256(ix, _mm256_set1_epi16(N as i16 - 1));
+        std::mem::swap(&mut e0, &mut e1);
+    }
+    let mut idx = [0u8; 16];
+    _mm_storeu_si128(
+        idx.as_mut_ptr() as *mut __m128i,
+        _mm_packus_epi16(
+            _mm256_castsi256_si128(ix),
+            _mm256_extracti128_si256::<1>(ix),
+        ),
+    );
+    Some(AlphaFit {
+        e0: e0 as u8,
+        e1: e1 as u8,
+        idx,
+        err,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::bc7 as scalar;
+    use super::super::alpha_nbhd_avx2;
     use super::*;
 
     /// xorshift64*, as the other oracles use.
@@ -471,6 +619,78 @@ mod tests {
             3 => (i as u64 * n / 16) as u8,
             _ => r.below(n) as u8,
         })
+    }
+
+    fn check_alpha(px: &[[u8; 4]; 16], what: &str) {
+        fn one<const N: usize>(px: &[[u8; 4]; 16], what: &str) {
+            let want = scalar::alpha_search_scalar::<N>(px, i64::MAX);
+            assert_eq!(
+                alpha_search_avx2::<N>(px, i32::MAX),
+                want,
+                "N={N} {what} {px:?}"
+            );
+            // The limit is exclusive: at the error itself there is no result.
+            let err = want.map_or(0, |f| f.err);
+            assert_eq!(alpha_search_avx2::<N>(px, err), None, "N={N} {what}");
+            assert_eq!(alpha_search_avx2::<N>(px, err + 1), want, "N={N} {what}");
+            // The older neighbourhood kernel, seeded with the block's range.
+            let alpha: [u8; 16] = core::array::from_fn(|i| px[i][3]);
+            let (lo, hi) = alpha
+                .iter()
+                .fold((255, 0), |(l, h), &v| (v.min(l), v.max(h)));
+            let (s0, s1, top) = if N == 8 {
+                (hi >> 2, lo >> 2, 63)
+            } else {
+                (hi, lo, 255)
+            };
+            let seed = scalar::score_alpha::<N>(&alpha, s0, s1).err;
+            let (e0, e1, _) = alpha_nbhd_avx2::<N>(&alpha, s0, s1, top, seed);
+            assert_eq!(
+                Some(scalar::score_alpha::<N>(&alpha, e0, e1)),
+                want,
+                "N={N} {what} {px:?}"
+            );
+        }
+        one::<4>(px, what);
+        one::<8>(px, what);
+    }
+
+    #[test]
+    fn alpha_search_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut r = Rng(0xA1FA_5EA2_C400_0001);
+        for case in 0..CASES {
+            let mut px = block(&mut r, case);
+            if case % 2 == 0 {
+                // Alpha of its own shape: a range anywhere, edges included.
+                let (lo, span) = (r.below(256) as i32, 1 + r.below(256));
+                for p in px.iter_mut() {
+                    p[3] = (lo - span as i32 / 2 + r.below(span) as i32).clamp(0, 255) as u8;
+                }
+            }
+            check_alpha(&px, "random");
+        }
+    }
+
+    /// Every alpha range, with the samples spread over it.
+    #[test]
+    fn alpha_search_matches_scalar_on_every_range() {
+        if !has_avx2() {
+            return;
+        }
+        let step = if cfg!(miri) { 51 } else { 1 };
+        for lo in (0..=255i32).step_by(step) {
+            for hi in (lo..=255).step_by(step) {
+                let px: [[u8; 4]; 16] = core::array::from_fn(|i| {
+                    // Both ends first and last, the rest quadratic in between.
+                    let t = (i * i) as i32;
+                    [0, 0, 0, (lo + (hi - lo) * t / 225) as u8]
+                });
+                check_alpha(&px, "range");
+            }
+        }
     }
 
     #[test]
