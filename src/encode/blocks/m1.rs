@@ -81,6 +81,45 @@ const P2: [[[u8; 4]; 4]; 64] = [
 /// Trying a fixed shortlist replaces the 64-shape ranking entirely.
 const SHORTLIST: [u8; 8] = [2, 10, 13, 16, 0, 23, 15, 14];
 
+/// Every shortlisted shape puts subset 1's anchor on the last pixel (checked at
+/// compile time in [`Members::new`]).
+const ANCHOR1: usize = 15;
+
+/// One shape's member pixels per subset, ascending, with the member counts.
+/// Entries past the count are 0 and never read.
+struct Members {
+    idx: [[usize; 16]; 2],
+    n: [usize; 2],
+}
+
+impl Members {
+    const fn new(part: u8) -> Self {
+        let tbl = &P2[part as usize];
+        let mut m = Members {
+            idx: [[0; 16]; 2],
+            n: [0; 2],
+        };
+        let mut i = 0;
+        while i < 16 {
+            let v = tbl[i / 4][i % 4];
+            let s = (v & 0x7F) as usize;
+            m.idx[s][m.n[s]] = i;
+            m.n[s] += 1;
+            assert!((v & 0x80 != 0) == (i == 0 || i == ANCHOR1));
+            i += 1;
+        }
+        m
+    }
+}
+
+/// [`Members`] of each [`SHORTLIST`] shape, in shortlist order.
+static MEMBERS: [Members; 8] = {
+    const fn m(k: usize) -> Members {
+        Members::new(SHORTLIST[k])
+    }
+    [m(0), m(1), m(2), m(3), m(4), m(5), m(6), m(7)]
+};
+
 pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([u8; 16], i64)> {
     // NOTE: a color-space 2-cluster pre-gate was tried and REVERTED — the
     // biggest winners (startscreen +13.5 dB) are GRADIENT blocks where a
@@ -100,7 +139,7 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
     }
     let mut best: Option<([u8; 16], i64)> = None;
     let mut best_err = err_limit;
-    for &part in &SHORTLIST {
+    for (k, &part) in SHORTLIST.iter().enumerate() {
         let tbl = &P2[part as usize];
         // Subset 1 only, branchlessly: the table entry is already 0 or 1, so it
         // doubles as the mask. Subset 0 is derived, not accumulated.
@@ -131,7 +170,7 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
         if est * 2 >= best_err {
             continue;
         }
-        if let Some((bits, err)) = fit_partition(pixels, part, best_err) {
+        if let Some((bits, err)) = fit_partition(pixels, k, best_err) {
             if err < best_err {
                 best_err = err;
                 best = Some((bits, err));
@@ -141,27 +180,9 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
     best
 }
 
-fn fit_partition(pixels: &[[u8; 4]; 16], part: u8, err_limit: i64) -> Option<([u8; 16], i64)> {
-    let tbl = &P2[part as usize];
-    let mut members: [([usize; 16], usize); 2] = [([0; 16], 0); 2];
-    let mut anchor1 = 0usize;
-    for i in 0..16 {
-        let v = tbl[i / 4][i % 4];
-        // A BC7 two-subset partition names subset 0 or 1 in the low bits and
-        // flags the anchor in 0x80, so `& 1` and `& 15` below are no-ops on
-        // every table entry — but they are what lets the compiler retire the
-        // bounds checks. Sixteen pixels split across two subsets means neither
-        // count can pass sixteen, so `slot` is always a valid slot.
-        let s = ((v & 0x7F) as usize) & 1;
-        debug_assert!((v & 0x7F) < 2);
-        let slot = members[s].1 & 15;
-        debug_assert!(members[s].1 < 16);
-        members[s].0[slot] = i;
-        members[s].1 += 1;
-        if v & 0x80 != 0 && s == 1 {
-            anchor1 = i;
-        }
-    }
+/// `k` is a [`SHORTLIST`] position.
+fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<([u8; 16], i64)> {
+    let members = &MEMBERS[k & 7];
 
     let mut q = [[[0u8; 3]; 2]; 2]; // [subset][endpoint][chan]
     let mut pbits = [0u8; 2];
@@ -172,7 +193,7 @@ fn fit_partition(pixels: &[[u8; 4]; 16], part: u8, err_limit: i64) -> Option<([u
         // `n` counts members of one subset of a sixteen-pixel block, so the
         // clamp is a no-op — and it is what lets every `idxs[..n]` below drop
         // its slice bounds check.
-        let (idxs, n) = (members[s].0, members[s].1.min(16));
+        let (idxs, n) = (&members.idx[s], members.n[s].min(16));
         // seed endpoints: luminance extrema over the subset
         let mut min_l = i32::MAX;
         let mut max_l = i32::MIN;
@@ -211,16 +232,16 @@ fn fit_partition(pixels: &[[u8; 4]; 16], part: u8, err_limit: i64) -> Option<([u
         }
     }
 
-    // Anchor constraints: pixel 0 (subset 0) and anchor1 (subset 1) need
+    // Anchor constraints: pixel 0 (subset 0) and pixel 15 (subset 1) need
     // index MSB 0; W3 symmetry keeps recon identical under swap+invert.
-    for &(s, anchor) in &[(0usize, 0usize), (1, anchor1)] {
+    for &(s, anchor) in &[(0usize, 0usize), (1, ANCHOR1)] {
         debug_assert!(anchor < 16);
         if indices[anchor & 15] >= 4 {
             q[s].swap(0, 1);
             // `n` counts members of one subset of a sixteen-pixel block, so the
             // clamp is a no-op — and it is what lets every `idxs[..n]` below drop
             // its slice bounds check.
-            let (idxs, n) = (members[s].0, members[s].1.min(16));
+            let (idxs, n) = (&members.idx[s], members.n[s].min(16));
             for &i in idxs.iter().take(n) {
                 debug_assert!(i < 16);
                 indices[i & 15] = 7 - indices[i & 15];
@@ -228,7 +249,7 @@ fn fit_partition(pixels: &[[u8; 4]; 16], part: u8, err_limit: i64) -> Option<([u
         }
     }
 
-    Some((pack(part, &q, &pbits, &indices, anchor1), total_err))
+    Some((pack(SHORTLIST[k & 7], &q, &pbits, &indices), total_err))
 }
 
 /// Fit one subset: both shared p-bits, per-channel ±1 quantizer search,
@@ -370,13 +391,7 @@ fn unquant6p(q: [u8; 3], p: u8) -> [u8; 3] {
 // Hot kernel: the indexed loop is the instruction-count-tuned form; not
 // restructured for a style lint.
 #[allow(clippy::needless_range_loop)]
-fn pack(
-    part: u8,
-    q: &[[[u8; 3]; 2]; 2],
-    pbits: &[u8; 2],
-    indices: &[u8; 16],
-    anchor1: usize,
-) -> [u8; 16] {
+fn pack(part: u8, q: &[[[u8; 3]; 2]; 2], pbits: &[u8; 2], indices: &[u8; 16]) -> [u8; 16] {
     let mut bw = BitWriter::default();
     bw.write_bits(0, 1);
     bw.write_bits(1, 1); // mode 1
@@ -391,7 +406,7 @@ fn pack(
     bw.write_bits(pbits[0] as u32, 1);
     bw.write_bits(pbits[1] as u32, 1);
     for (i, &v) in indices.iter().enumerate() {
-        let bits = if i == 0 || i == anchor1 { 2 } else { 3 };
+        let bits = if i == 0 || i == ANCHOR1 { 2 } else { 3 };
         bw.write_bits(v as u32, bits);
     }
     bw.into_array()
@@ -428,6 +443,24 @@ mod tests {
                 let c = [v, 255 - v, v ^ 0x55];
                 assert_eq!(quantize6p(c, p), quantize6p_search(c, p), "v {v} p {p}");
             }
+        }
+    }
+
+    /// The constant member lists against a walk of the partition table.
+    #[test]
+    fn members_match_partition_table() {
+        for (k, &part) in SHORTLIST.iter().enumerate() {
+            let m = &MEMBERS[k];
+            assert_eq!(m.n[0] + m.n[1], 16);
+            let mut seen = [0usize; 2];
+            for i in 0..16 {
+                let v = P2[part as usize][i / 4][i % 4];
+                let s = (v & 1) as usize;
+                assert_eq!(m.idx[s][seen[s]], i, "shape {part}");
+                seen[s] += 1;
+                assert_eq!(v & 0x80 != 0, i == 0 || i == ANCHOR1, "shape {part}");
+            }
+            assert_eq!(seen, m.n, "shape {part}");
         }
     }
 }
