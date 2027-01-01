@@ -149,7 +149,22 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
     //
     // Promise gate: the 2-cluster bound must project a >=2x reduction —
     // a marginal promise never survives quantization + 3-bit indices.
-    let (bounds, mut open) = shape_bounds(pixels, err_limit);
+    let (bounds, open) = shape_bounds(pixels, err_limit);
+    if open == 0 {
+        return None;
+    }
+    fit_open_shapes(pixels, &bounds, open, err_limit)
+}
+
+/// Fit the shapes in `open` and pack the best. Kept out of line: few blocks get
+/// here, and the fits need a large frame and every saved vector register.
+#[inline(never)]
+fn fit_open_shapes(
+    pixels: &[[u8; 4]; 16],
+    bounds: &[i32; 8],
+    mut open: u32,
+    err_limit: i64,
+) -> Option<([u8; 16], i64)> {
     let mut best: Option<Fit> = None;
     let mut best_err = err_limit;
     while open != 0 {
@@ -183,6 +198,8 @@ fn shape_bounds(pixels: &[[u8; 4]; 16], err_limit: i64) -> ([i32; 8], u32) {
     shape_bounds_scalar(pixels, err_limit)
 }
 
+// Out of line so the AVX2 path does not carry its frame.
+#[inline(never)]
 pub(super) fn shape_bounds_scalar(pixels: &[[u8; 4]; 16], err_limit: i64) -> ([i32; 8], u32) {
     // Channel totals alongside `sq`, in the same pass. They make the per-
     // partition accumulation half the work: subset 0's sum is the total minus
@@ -262,6 +279,8 @@ fn luma_extrema(pixels: &[[u8; 4]; 16], idxs: &[usize]) -> ([u8; 3], [u8; 3]) {
 }
 
 /// `k` is a [`SHORTLIST`] position.
+// Out of line for the same reason as `shape_bounds_scalar`.
+#[inline(never)]
 pub(super) fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
     let members = &MEMBERS[k & 7];
 
