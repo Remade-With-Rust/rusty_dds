@@ -1,5 +1,6 @@
 //! AVX2 kernels for the BC1 endpoint search in [`super::super::bc1`].
 
+use crate::encode::tuning::BC1_LATTICE_ROUNDS;
 use std::arch::x86_64::*;
 
 /// 565 steps by candidate: entries 0..3 lower a field of the larger word,
@@ -26,6 +27,7 @@ static STEP: [u16; 8] = [1 << 11, 1 << 5, 1, 1 << 11, 1 << 5, 1, 0, 0];
 /// - A move out of the field's range is clamped back onto the incumbent, and a
 ///   move onto the other endpoint leaves a subset of the incumbent's palette.
 ///   Neither can be strictly better, which is what skipping them means.
+#[inline]
 pub(in crate::encode::blocks) fn bc1_lattice_avx2(
     pixels: &[[u8; 4]; 16],
     c0: u16,
@@ -38,11 +40,20 @@ pub(in crate::encode::blocks) fn bc1_lattice_avx2(
     debug_assert!(c0 > c1);
     // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above); the pixel
     // array is fixed-size and read with unaligned loads.
-    unsafe { bc1_lattice_avx2_impl(pixels, c0, c1, psq, best_err, rounds) }
+    unsafe {
+        if rounds == BC1_LATTICE_ROUNDS {
+            bc1_lattice_avx2_impl::<BC1_LATTICE_ROUNDS>(pixels, c0, c1, psq, best_err, rounds)
+        } else {
+            bc1_lattice_avx2_impl::<0>(pixels, c0, c1, psq, best_err, rounds)
+        }
+    }
 }
 
+/// `FIXED` is the round count when it is known, 0 to take `rounds` instead. A
+/// known count unrolls the climb; a plain argument leaves that to whether the
+/// compiler sees the caller and this function together.
 #[target_feature(enable = "avx2")]
-unsafe fn bc1_lattice_avx2_impl(
+unsafe fn bc1_lattice_avx2_impl<const FIXED: u32>(
     pixels: &[[u8; 4]; 16],
     mut c0: u16,
     mut c1: u16,
@@ -50,6 +61,7 @@ unsafe fn bc1_lattice_avx2_impl(
     mut best_err: i32,
     rounds: u32,
 ) -> Option<([u8; 8], i32)> {
+    let rounds = if FIXED == 0 { rounds } else { FIXED };
     let base = pixels.as_ptr() as *const u8;
     let bytes = _mm256_set1_epi32(0x00FF_00FF);
     let minus = _mm256_set1_epi32(0xFFFF_0000u32 as i32);
