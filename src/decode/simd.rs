@@ -34,6 +34,9 @@ use core::arch::x86_64::{
     _mm_unpacklo_epi16, _mm_unpacklo_epi64, _mm_unpacklo_epi8,
 };
 
+/// Whole-block AVX2 kernels for BC7.
+pub(super) mod bc7;
+
 // The register pre-packing (`pack4`, `pack_bd3`, `pack_bd4`, ...) and the
 // 16-bit-lane safety argument moved to `super::interp_pack`, shared with the
 // aarch64 NEON mirror (`decode::neon`) so the layout has one definition.

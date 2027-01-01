@@ -1475,6 +1475,9 @@ fn blit_rgba4(
 /// benchmarks could not see this, because each one only ever exercises a single
 /// decoder and never pays for the other seven being resident.
 ///
+/// On x86_64 with AVX2 a whole-block kernel claims the block first; the
+/// functions below are its fallback and its oracle.
+///
 /// Returns `false` for the reserved encoding, which falls through to the
 /// general decoder to be zero-filled per spec.
 #[inline]
@@ -1490,6 +1493,8 @@ pub(crate) fn bc7_fast_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
         3 => bc7_mode3_block(blk, out, pitch),
         4 => bc7_mode4_block(blk, out, pitch),
         5 => bc7_mode5_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        6 if crate::decode::simd::bc7::mode6(blk, out, pitch) => true,
         6 => bc7_mode6_block(blk, out, pitch),
         7 => bc7_mode7_block(blk, out, pitch),
         _ => false,
@@ -2835,7 +2840,7 @@ const BC7_WEIGHTS4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51
 /// gain is real only once the surface fits in cache. That is not a small case:
 /// a full mip chain is mostly small surfaces, so a streamer decoding chains
 /// spends most of its decode time in exactly this range.
-fn bc7_mode6_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode6_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     // Mode is unary: `mode` zero bits then a one. Bit 7 is already the first
     // endpoint bit, so only the low seven identify the mode.
     if blk[0] & 0x7f != 0x40 {
