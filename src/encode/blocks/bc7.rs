@@ -1256,20 +1256,25 @@ pub(super) fn try_bc7_mode6(
 /// vectorising only the second half forces a 128-byte `uw` array into existence
 /// that nothing needed before — and that costs more than the vectorisation saves.
 ///
-/// Caching the index-only half was refuted separately above. Both routes are
-/// now closed with numbers.
+/// Caching the index-only half was refuted separately above.
+///
+/// Both refutations are about the float sums. The AVX2 arm below needs no `uw`
+/// array: it sums byte weights times byte pixels in integers and derives the
+/// `1 - w` half by subtraction.
+///
 /// Least-squares endpoints for a fixed mode-6 index assignment.
 ///
-/// Called 9.14 times a block by the RDO donor loop on identical pixels, so the
-/// hot entry point is [`ls_endpoints_mode6_pxv`], which takes them
-/// pre-converted. This wrapper is for the one-per-block baseline call.
+/// Called 9.14 times a block by the RDO donor loop on identical pixels, so that
+/// loop uses [`ls_endpoints_mode6_pxv`], which takes them pre-converted. This
+/// is the one-per-block baseline call; its kernel sums in integers, which is
+/// exact (see [`simd::bc7::ls_mode6_avx2`]).
 pub(super) fn ls_endpoints_mode6(
     pixels: &[[u8; 4]; 16],
     indices: &[u8; 16],
 ) -> Option<([u8; 4], [u8; 4])> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if simd::has_avx2() {
-        return ls_endpoints_mode6_pxv(&simd::ls_pixels_mode6(pixels), indices);
+        return simd::bc7::ls_mode6_avx2(pixels, indices);
     }
     ls_endpoints_mode6_scalar(pixels, indices)
 }

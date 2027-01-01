@@ -112,6 +112,123 @@ unsafe fn seeds_extra_impl(
     (mean, Some((pixels[pair >> 4], pixels[pair & 15])))
 }
 
+/// Mode-6 weights as bytes, addressed by a 4-bit index.
+const W6_BYTES: [i8; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+
+#[target_feature(enable = "avx2")]
+unsafe fn ls_mode6_impl(pixels: &[[u8; 4]; 16], indices: &[u8; 16]) -> Option<(u32, u32)> {
+    let w = _mm_shuffle_epi8(
+        _mm_loadu_si128(W6_BYTES.as_ptr() as *const __m128i),
+        _mm_loadu_si128(indices.as_ptr() as *const __m128i),
+    );
+    ls_solve_weights(pixels, w)
+}
+
+/// Least-squares endpoints of a mode-6 index assignment; `None` when the
+/// normal equations are singular. Twin of `ls_endpoints_mode6_scalar`.
+#[allow(clippy::type_complexity)]
+pub(in crate::encode::blocks) fn ls_mode6_avx2(
+    pixels: &[[u8; 4]; 16],
+    indices: &[u8; 16],
+) -> Option<([u8; 4], [u8; 4])> {
+    debug_assert!(has_avx2());
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above); both arrays
+    // are fixed-size and read with unaligned loads.
+    let (e0, e1) = unsafe { ls_mode6_impl(pixels, indices)? };
+    Some((e0.to_le_bytes(), e1.to_le_bytes()))
+}
+
+/// Solve for the two endpoints, given each pixel's weight `w` in 64ths.
+///
+/// # Why integer sums give the scalar's bits
+///
+/// The scalar accumulates in f32, but its weights are `k / 64`, so its sums are
+/// multiples of 1/4096 up to 16 and multiples of 1/64 up to 4080. Both fit 24
+/// bits: no addition there ever rounds, in any order. The integers below are
+/// those sums times 4096 (`a*`) and 64 (`b*`). A power-of-two factor passes
+/// through multiply, subtract and divide without changing a mantissa, so once
+/// `det` is rescaled the quotients are the scalar's, bit for bit.
+///
+/// The rounding is `round_clamp_u8`: after the clamp, `x - trunc(x)` is exact
+/// in f32, so comparing it with a half decides exactly as `floor(x + 0.5)` does
+/// in f64.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn ls_solve_weights(pixels: &[[u8; 4]; 16], w: __m128i) -> Option<(u32, u32)> {
+    let src = pixels.as_ptr() as *const u8;
+    let ones = _mm256_set1_epi16(1);
+
+    // sum w and sum w^2.
+    let sad = _mm_sad_epu8(w, _mm_setzero_si128());
+    let ww = _mm_madd_epi16(_mm_maddubs_epi16(w, w), _mm256_castsi256_si128(ones));
+    let h = _mm_hadd_epi32(sad, ww);
+    let h = _mm_hadd_epi32(h, h);
+    let (sw, a11) = (_mm_cvtsi128_si32(h), _mm_extract_epi32::<1>(h));
+    let a01 = 64 * sw - a11;
+    let a00 = 65_536 - 128 * sw + a11;
+    let (a00, a01, a11) = (a00 as f32, a01 as f32, a11 as f32);
+    let det = a00 * a11 - a01 * a01;
+    // The scalar's `1e-4`, times 4096^2.
+    if det.abs() < 1e-4 * 16_777_216.0 {
+        return None;
+    }
+
+    // Four pixels per 128-bit lane, as [RRRR GGGG BBBB AAAA].
+    let planar = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    ));
+    let ld = |off: usize| {
+        _mm256_shuffle_epi8(_mm256_loadu_si256(src.add(off) as *const __m256i), planar)
+    };
+    let (x0, x1) = (ld(0), ld(32));
+    // Each lane's four weights, repeated for its four channels.
+    let wy = _mm256_castsi128_si256(w);
+    let w0 = _mm256_permutevar8x32_epi32(wy, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
+    let w1 = _mm256_permutevar8x32_epi32(wy, _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3));
+    // `maddubs` peaks at 2 * 255 * 64 = 32_640 and cannot saturate.
+    let s1 = _mm256_add_epi32(
+        _mm256_madd_epi16(_mm256_maddubs_epi16(x0, w0), ones),
+        _mm256_madd_epi16(_mm256_maddubs_epi16(x1, w1), ones),
+    );
+    let s1 = _mm_add_epi32(
+        _mm256_castsi256_si128(s1),
+        _mm256_extracti128_si256::<1>(s1),
+    );
+    let ones8 = _mm256_set1_epi8(1);
+    let sx = _mm256_madd_epi16(
+        _mm256_add_epi16(
+            _mm256_maddubs_epi16(x0, ones8),
+            _mm256_maddubs_epi16(x1, ones8),
+        ),
+        ones,
+    );
+    let sx = _mm_add_epi32(
+        _mm256_castsi256_si128(sx),
+        _mm256_extracti128_si256::<1>(sx),
+    );
+    // sum (64 - w) * x
+    let s0 = _mm_sub_epi32(_mm_slli_epi32::<6>(sx), s1);
+
+    // Endpoint 0 in the low lane, endpoint 1 in the high one.
+    let b = _mm256_cvtepi32_ps(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(s0), s1));
+    let b_swapped = _mm256_permute2f128_ps::<1>(b, b);
+    let diag = _mm256_insertf128_ps::<1>(_mm256_set1_ps(a11), _mm_set1_ps(a00));
+    let num = _mm256_sub_ps(
+        _mm256_mul_ps(diag, b),
+        _mm256_mul_ps(_mm256_set1_ps(a01), b_swapped),
+    );
+    let x = _mm256_div_ps(num, _mm256_set1_ps(det * (1.0 / 64.0)));
+
+    let c = _mm256_min_ps(_mm256_max_ps(x, _mm256_setzero_ps()), _mm256_set1_ps(255.0));
+    let t = _mm256_cvttps_epi32(c);
+    let up =
+        _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_sub_ps(c, _mm256_cvtepi32_ps(t)), _mm256_set1_ps(0.5));
+    let t = _mm256_sub_epi32(t, _mm256_castps_si256(up));
+    let p = _mm_packus_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+    let e = _mm_cvtsi128_si64(_mm_packus_epi16(p, p)) as u64;
+    Some((e as u32, (e >> 32) as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::bc7 as scalar;
@@ -158,6 +275,38 @@ mod tests {
     }
 
     const CASES: u32 = if cfg!(miri) { 16 } else { 100_000 };
+
+    /// Sixteen indices below `n`: constant, two-valued, ramp or random, so that
+    /// singular and barely solvable systems both occur.
+    fn index_set(r: &mut Rng, n: u64) -> [u8; 16] {
+        let kind = r.below(5);
+        let (a, b) = (r.below(n) as u8, r.below(n) as u8);
+        let odd = r.below(16) as usize;
+        core::array::from_fn(|i| match kind {
+            0 => a,
+            1 => [a, b][i & 1],
+            2 => [a, b][usize::from(i == odd)],
+            3 => (i as u64 * n / 16) as u8,
+            _ => r.below(n) as u8,
+        })
+    }
+
+    #[test]
+    fn ls_mode6_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut r = Rng(0x0DD5_EED5_1357_2468);
+        for case in 0..CASES {
+            let px = block(&mut r, case);
+            let idx = index_set(&mut r, 16);
+            assert_eq!(
+                ls_mode6_avx2(&px, &idx),
+                scalar::ls_endpoints_mode6_scalar(&px, &idx),
+                "case {case} {px:?} {idx:?}"
+            );
+        }
+    }
 
     #[test]
     fn seeds_extra_matches_scalar() {
