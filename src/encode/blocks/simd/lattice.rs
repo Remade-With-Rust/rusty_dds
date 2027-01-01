@@ -231,6 +231,127 @@ unsafe fn bc1_lattice_avx2_impl(
     Some((v.to_le_bytes(), err))
 }
 
+/// One row per 2-bit index: `1 - w` four times, `w` four times, then the three
+/// products the normal equations sum. The same f32 operations the scalar runs
+/// per pixel, evaluated at compile time. Padded so one offset serves both loads.
+macro_rules! ls_row {
+    ($u:expr, $w:expr) => {{
+        const U: f32 = $u;
+        const W: f32 = $w;
+        [
+            U,
+            U,
+            U,
+            U,
+            W,
+            W,
+            W,
+            W,
+            U * U,
+            U * W,
+            W * W,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ]
+    }};
+}
+const THIRD: f32 = 1.0 / 3.0;
+const THIRDS: f32 = 2.0 / 3.0;
+static LS: [[f32; 16]; 4] = [
+    ls_row!(1.0, 0.0),
+    ls_row!(0.0, 1.0),
+    ls_row!(1.0 - THIRD, THIRD),
+    ls_row!(1.0 - THIRDS, THIRDS),
+];
+
+/// Least-squares endpoints for a fixed BC1 index table, rounded and quantised
+/// to 565. Vector twin of `ls_endpoints_bc1_scalar`.
+///
+/// # Bit-identity
+///
+/// Every sum is a lane that adds the scalar's products in pixel order, with the
+/// multiply and the add kept separate. The weights and their products come from
+/// [`LS`]. `u8 -> f32` is exact, the solve is the scalar's expression per lane,
+/// and the rounding is the one [`super::round_lanes`] documents. The pixel's
+/// alpha rides along in an unused lane and is masked out before packing.
+pub(in crate::encode::blocks) fn bc1_ls_565_avx2(
+    pixels: &[[u8; 4]; 16],
+    table: u32,
+) -> Option<(u16, u16)> {
+    debug_assert!(super::has_avx2());
+    // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above); the pixel
+    // array is fixed-size and read with unaligned loads.
+    unsafe { bc1_ls_565_avx2_impl(pixels, table) }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn bc1_ls_565_avx2_impl(pixels: &[[u8; 4]; 16], table: u32) -> Option<(u16, u16)> {
+    let base = pixels.as_ptr() as *const u8;
+    let rows = LS.as_ptr() as *const u8;
+    // Each 2-bit index sits at bits 6..8 of its shifted word: the byte offset
+    // of a 64-byte row, at most 192.
+    let bits = (table as u64) << 6;
+    let mut b = _mm256_setzero_ps(); // [b0.rgba, b1.rgba]
+    let mut a = _mm_setzero_ps(); // [a00, a01, a11, 0]
+    for row in 0..4usize {
+        let p = _mm256_broadcastsi128_si256(_mm_loadu_si128(base.add(row * 16) as *const __m128i));
+        macro_rules! px {
+            ($k:literal) => {{
+                const B: i32 = 4 * $k;
+                const Z: i32 = -256; // three zeroed bytes above the one kept
+                let open = _mm256_setr_epi32(
+                    Z | B,
+                    Z | (B + 1),
+                    Z | (B + 2),
+                    Z | (B + 3),
+                    Z | B,
+                    Z | (B + 1),
+                    Z | (B + 2),
+                    Z | (B + 3),
+                );
+                let x = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(p, open));
+                let r = rows.add(((bits >> (8 * row + 2 * $k)) & 0xC0) as usize);
+                b = _mm256_add_ps(b, _mm256_mul_ps(x, _mm256_loadu_ps(r as *const f32)));
+                a = _mm_add_ps(a, _mm_loadu_ps(r.add(32) as *const f32));
+            }};
+        }
+        px!(0);
+        px!(1);
+        px!(2);
+        px!(3);
+    }
+    let a00 = _mm_shuffle_ps::<0x00>(a, a);
+    let a01 = _mm_shuffle_ps::<0x55>(a, a);
+    let a11 = _mm_shuffle_ps::<0xAA>(a, a);
+    let det = _mm_sub_ps(_mm_mul_ps(a00, a11), _mm_mul_ps(a01, a01));
+    if _mm_cvtss_f32(det).abs() < 1e-4 {
+        return None;
+    }
+    // Low half: (a11 * b0 - a01 * b1) / det. High: (a00 * b1 - a01 * b0) / det.
+    let e = _mm256_div_ps(
+        _mm256_sub_ps(
+            _mm256_mul_ps(_mm256_set_m128(a00, a11), b),
+            _mm256_mul_ps(
+                _mm256_set_m128(a01, a01),
+                _mm256_permute2f128_ps::<0x01>(b, b),
+            ),
+        ),
+        _mm256_set_m128(det, det),
+    );
+    let w = _mm_packs_epi32(
+        super::round_lanes(_mm256_castps256_ps128(e)),
+        super::round_lanes(_mm256_extractf128_ps::<1>(e)),
+    );
+    // `to_565` scaled by eight, so that all three fields shift the same way.
+    let w = _mm_and_si128(w, _mm_setr_epi16(0xF8, 0xFC, 0xF8, 0, 0xF8, 0xFC, 0xF8, 0));
+    let w = _mm_madd_epi16(w, _mm_setr_epi16(2048, 64, 1, 0, 2048, 64, 1, 0));
+    let w = _mm_cvtsi128_si64(_mm_srli_epi32::<3>(_mm_hadd_epi32(w, w)));
+    Some((w as u16, (w >> 32) as u16))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::*;
@@ -310,5 +431,29 @@ mod tests {
             }
         }
         assert!(wins > 10_000, "the climb was barely exercised: {wins}");
+    }
+
+    #[test]
+    fn bc1_ls_565_matches_scalar() {
+        if !simd::has_avx2() {
+            return;
+        }
+        let mut next = rng(0x1e57_59a4_e5ee_d002);
+        let mut none = 0;
+        for case in 0..120_000u32 {
+            let px = block(&mut next, case);
+            let r = next();
+            let table = match case % 4 {
+                // One index everywhere, or everywhere but one pixel: singular
+                // and near-singular systems.
+                0 => (r & 3) as u32 * 0x5555_5555,
+                1 => (r & 3) as u32 * 0x5555_5555 ^ 1 << ((r >> 8) & 31),
+                _ => (r >> 32) as u32,
+            };
+            let got = super::bc1_ls_565_avx2(&px, table);
+            none += got.is_none() as u32;
+            assert_eq!(got, ls_endpoints_bc1_scalar(&px, table), "case {case}");
+        }
+        assert!(none > 1_000);
     }
 }

@@ -123,11 +123,12 @@ pub(super) fn encode_bc1_bytes(pixels: [[u8; 4]; 16]) -> [u8; 8] {
         let Some((e0, e1)) = ls_endpoints_bc1(&pixels, &best) else {
             break;
         };
-        let prev = best_err;
-        consider_bc1(&pixels, e0, e1, psq, &mut best, &mut best_err);
-        if best_err >= prev {
+        // The fit returns only what is strictly better than `best_err`.
+        let Some((cand, err)) = pack_bc1_scored_565_nudged(&pixels, e0, e1, psq, best_err) else {
             break;
-        }
+        };
+        best = cand;
+        best_err = err;
     }
     if best_err > bc1_lattice_min_err() {
         lattice_refine_bc1(&pixels, psq, &mut best, &mut best_err);
@@ -680,26 +681,28 @@ pub(super) fn pca_extremes_rgb_scalar(pixels: &[[u8; 4]; 16]) -> Option<([u8; 3]
     Some((hi_p, lo_p))
 }
 
-/// LS endpoints from a packed BC1 block's indices (4-color mode only).
-/// Weights toward c1: idx0=0, idx1=1, idx2=1/3, idx3=2/3.
-pub(super) fn ls_endpoints_bc1(
-    pixels: &[[u8; 4]; 16],
-    block: &[u8; 8],
-) -> Option<([u8; 3], [u8; 3])> {
+/// LS endpoints, as 565 words, from a packed BC1 block's indices (4-color mode
+/// only).
+pub(super) fn ls_endpoints_bc1(pixels: &[[u8; 4]; 16], block: &[u8; 8]) -> Option<(u16, u16)> {
     let c0 = u16::from_le_bytes([block[0], block[1]]);
     let c1 = u16::from_le_bytes([block[2], block[3]]);
     if c0 <= c1 {
         return None; // 3-color + punch-through mode: skip LS.
     }
     let table = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-    // The RDO path has solved these same normal equations with a vector
-    // accumulator since section 71; the plain encoder was never routed through
-    // it. Scalar this measured 551 instructions dynamic, 2.0 times a block.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if simd::has_avx2() {
-        let (e0, e1) = simd::bc1_ls_endpoints_avx2(pixels, table)?;
-        return Some(([e0[0], e0[1], e0[2]], [e1[0], e1[1], e1[2]]));
+        return simd::lattice::bc1_ls_565_avx2(pixels, table);
     }
+    ls_endpoints_bc1_scalar(pixels, table)
+}
+
+/// Weights toward c1: idx0=0, idx1=1, idx2=1/3, idx3=2/3.
+///
+/// Kept OUT of line: the fallback arm of an AVX2 dispatch, and its oracle.
+#[cold]
+#[inline(never)]
+pub(super) fn ls_endpoints_bc1_scalar(pixels: &[[u8; 4]; 16], table: u32) -> Option<(u16, u16)> {
     const W: [f32; 4] = [0.0, 1.0, 1.0 / 3.0, 2.0 / 3.0];
     let mut a00 = 0f32;
     let mut a01 = 0f32;
@@ -730,7 +733,7 @@ pub(super) fn ls_endpoints_bc1(
         e0[c] = super::round_clamp_u8(x0);
         e1[c] = super::round_clamp_u8(x1);
     }
-    Some((e0, e1))
+    Some((to_565(e0), to_565(e1)))
 }
 
 pub(super) fn channel_minmax_rgb(pixels: &[[u8; 4]; 16]) -> ([u8; 3], [u8; 3]) {
