@@ -2836,8 +2836,9 @@ const BC7_WEIGHTS4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51
 /// a full mip chain is mostly small surfaces, so a streamer decoding chains
 /// spends most of its decode time in exactly this range.
 fn bc7_mode6_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
-    // Mode is unary: `mode` zero bits then a one. Mode 6 is 0x40 exactly.
-    if blk[0] != 0x40 {
+    // Mode is unary: `mode` zero bits then a one. Bit 7 is already the first
+    // endpoint bit, so only the low seven identify the mode.
+    if blk[0] & 0x7f != 0x40 {
         return false;
     }
     let Ok(bytes) = <[u8; 16]>::try_from(&blk[..16]) else {
@@ -2973,7 +2974,8 @@ mod bc7_mode6_tests {
                     blk[8..].copy_from_slice(&b.to_le_bytes());
                 }
             }
-            blk[0] = 0x40; // force mode 6
+            // Force mode 6; bit 7 belongs to the first endpoint.
+            blk[0] = 0x40 | (((case & 1) as u8) << 7);
 
             let mut ours = [0u8; 64];
             assert!(
