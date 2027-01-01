@@ -28,9 +28,10 @@ use core::arch::x86_64::{
     _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_permutevar_pd, _mm256_set1_epi16,
     _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi32, _mm256_setr_epi64x, _mm256_setr_epi8,
     _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi32, _mm256_srli_epi64,
-    _mm256_srlv_epi32, _mm256_srlv_epi64, _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
-    _mm_loadu_si128, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_shuffle_epi8,
-    _mm_srli_epi16, _mm_storeu_si128,
+    _mm256_srlv_epi32, _mm256_srlv_epi64, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_loadu_si128, _mm_mulhi_epu16,
+    _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_shuffle_epi8, _mm_srli_epi16,
+    _mm_storeu_si128,
 };
 
 use super::super::bcn::{BC7_P2_FIXUP, BC7_P2_SUBSET, BC7_P3_ANCHOR, BC7_P3_SUBSET};
@@ -650,6 +651,170 @@ unsafe fn three_subset_avx2(
     );
 }
 
+// ---------------------------------------------------------------- modes 4, 5
+
+/// Colour pairs then the alpha pair, `r0 r1 g0 g1 b0 b1 a0 a1`, each at the top
+/// of its lane, with the multipliers that widen them to eight bits.
+const fn dual_endpoints(
+    colour_at: u32,
+    colour_bits: u32,
+    alpha_at: u32,
+    alpha_bits: u32,
+) -> (Fields, [u16; 8]) {
+    let mut f = [(0, 0, 0); 16];
+    let mut w = [widen(colour_bits); 8];
+    let mut i = 0;
+    while i < 6 {
+        f[i as usize] = (colour_at + colour_bits * i, colour_bits, 16 - colour_bits);
+        i += 1;
+    }
+    f[6] = (alpha_at, alpha_bits, 16 - alpha_bits);
+    f[7] = (alpha_at + alpha_bits, alpha_bits, 16 - alpha_bits);
+    w[6] = widen(alpha_bits);
+    w[7] = widen(alpha_bits);
+    (fields(f), w)
+}
+
+static M4_ENDPOINTS: (Fields, [u16; 8]) = dual_endpoints(8, 5, 38, 6);
+static M4_INDICES2: Fields = index_fields(50, 2, 14);
+static M4_INDICES3: Fields = index_fields(81, 3, 13);
+static M5_ENDPOINTS: (Fields, [u16; 8]) = dual_endpoints(8, 7, 50, 8);
+static M5_COLOUR: Fields = index_fields(66, 2, 14);
+static M5_ALPHA: Fields = index_fields(97, 2, 14);
+
+/// `vpshufb` controls giving two pixels their colour pair in channels 0-2 and
+/// their alpha pair in channel 3, from the two weight sets interleaved. The
+/// second half is for the index-selection bit, which swaps the sets' roles.
+const fn dual_pairs() -> [[[u8; 32]; 2]; 2] {
+    let mut t = [[[0u8; 32]; 2]; 2];
+    let mut i = 0;
+    while i < 128 {
+        let (swap, reg, byte) = (i / 64, i / 32 % 2, i % 32);
+        let pixel = 2 * reg + byte % 16 / 8;
+        let alpha = (byte % 8 / 2 == 3) as usize;
+        t[swap][reg][byte] = (4 * pixel + 2 * (alpha ^ swap) + byte % 2) as u8;
+        i += 1;
+    }
+    t
+}
+
+static DUAL_PAIRS: [[[u8; 32]; 2]; 2] = dual_pairs();
+
+/// Byte shuffles for the rotation field: alpha trades places with one colour
+/// channel, in every pixel.
+const fn rotations() -> [[u8; 32]; 4] {
+    let mut t = [[0u8; 32]; 4];
+    let mut i = 0;
+    while i < 128 {
+        let (rotation, byte) = (i / 32, i % 32);
+        let channel = byte % 4;
+        let from = if rotation == 0 {
+            channel
+        } else if channel == 3 {
+            rotation - 1
+        } else if channel == rotation - 1 {
+            3
+        } else {
+            channel
+        };
+        t[rotation][byte] = (byte % 16 / 4 * 4 + from) as u8;
+        i += 1;
+    }
+    t
+}
+
+static ROTATIONS: [[u8; 32]; 4] = rotations();
+
+/// Decode one mode 4 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode4(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode4_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// Decode one mode 5 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode5(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode5_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode4_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    let b = _mm_loadu_si128(blk as *const __m128i);
+    let bb = _mm256_broadcastsi128_si256(b);
+    let head = *blk as usize;
+    let w2 = weight_pairs(spread16(bb, &M4_INDICES2), SCALE2);
+    let w3 = weight_pairs(spread16(bb, &M4_INDICES3), SCALE3);
+    let (pairs, rotation) = (&DUAL_PAIRS[head >> 7], &ROTATIONS[(head >> 5) & 3]);
+    dual_avx2(b, &M4_ENDPOINTS, w2, w3, pairs, rotation, dst, pitch);
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode5_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    let b = _mm_loadu_si128(blk as *const __m128i);
+    let bb = _mm256_broadcastsi128_si256(b);
+    let colour = weight_pairs(spread16(bb, &M5_COLOUR), SCALE2);
+    let alpha = weight_pairs(spread16(bb, &M5_ALPHA), SCALE2);
+    let (pairs, rotation) = (&DUAL_PAIRS[0], &ROTATIONS[*blk as usize >> 6]);
+    dual_avx2(b, &M5_ENDPOINTS, colour, alpha, pairs, rotation, dst, pitch);
+}
+
+/// Interpolate one endpoint pair per channel with two weight sets, then rotate
+/// the finished bytes. Rotating last is the same as permuting the endpoints and
+/// weights together first, as each output byte still comes from one channel.
+///
+/// # Safety
+///
+/// AVX2, and `dst` must be valid for `3 * pitch + 16` bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dual_avx2(
+    b: __m128i,
+    (endpoints, widen): &(Fields, [u16; 8]),
+    wa: __m256i,
+    wb: __m256i,
+    pairs: &[[u8; 32]; 2],
+    rotation: &[u8; 32],
+    dst: *mut u8,
+    pitch: usize,
+) {
+    let widen = _mm_loadu_si128(widen.as_ptr() as *const __m128i);
+    let e = _mm_mulhi_epu16(spread8(b, endpoints), widen);
+    let e = _mm256_broadcastq_epi64(_mm_packus_epi16(e, e));
+
+    // Pixels 0-3 and 8-11, then 4-7 and 12-15, both sets side by side.
+    let top = _mm256_unpacklo_epi16(wa, wb);
+    let bottom = _mm256_unpackhi_epi16(wa, wb);
+    let (c0, c1) = (load(&pairs[0]), load(&pairs[1]));
+    let p0 = lerp(e, _mm256_shuffle_epi8(top, c0));
+    let p1 = lerp(e, _mm256_shuffle_epi8(top, c1));
+    let p2 = lerp(e, _mm256_shuffle_epi8(bottom, c0));
+    let p3 = lerp(e, _mm256_shuffle_epi8(bottom, c1));
+    let rotation = load(rotation);
+    store_rows(
+        _mm256_shuffle_epi8(_mm256_packus_epi16(p0, p1), rotation),
+        _mm256_shuffle_epi8(_mm256_packus_epi16(p2, p3), rotation),
+        dst,
+        pitch,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::bcn;
@@ -663,6 +828,8 @@ mod tests {
         (1, mode1, bcn::bc7_mode1_block),
         (2, mode2, bcn::bc7_mode2_block),
         (3, mode3, bcn::bc7_mode3_block),
+        (4, mode4, bcn::bc7_mode4_block),
+        (5, mode5, bcn::bc7_mode5_block),
         (6, mode6, bcn::bc7_mode6_block),
         (7, mode7, bcn::bc7_mode7_block),
     ];

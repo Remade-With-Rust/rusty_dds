@@ -1499,7 +1499,11 @@ pub(crate) fn bc7_fast_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
         3 if crate::decode::simd::bc7::mode3(blk, out, pitch) => true,
         3 => bc7_mode3_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        4 if crate::decode::simd::bc7::mode4(blk, out, pitch) => true,
         4 => bc7_mode4_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        5 if crate::decode::simd::bc7::mode5(blk, out, pitch) => true,
         5 => bc7_mode5_block(blk, out, pitch),
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
         6 if crate::decode::simd::bc7::mode6(blk, out, pitch) => true,
@@ -1963,7 +1967,7 @@ fn bc7_p1_index_at(p: usize, bits: u32) -> (u32, u32) {
 /// over, which was enough to eat the gain the independent index reads produced.
 ///
 /// Returns `false` if the block is not mode 4.
-fn bc7_mode4_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode4_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     if blk[0] & 0x1f != 0x10 {
         return false;
     }
@@ -2552,7 +2556,7 @@ mod bc7_p3_tests {
 /// this does.
 ///
 /// Returns `false` if the block is not mode 5.
-fn bc7_mode5_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode5_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     // Five zero bits then a one; bits 6-7 are the rotation, so only the low six
     // bits identify the mode.
     if blk[0] & 0x3f != 0x20 {
