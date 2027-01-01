@@ -90,6 +90,9 @@ const ANCHOR1: usize = 15;
 struct Members {
     idx: [[usize; 16]; 2],
     n: [usize; 2],
+    /// Three set bits per member at bit `3 * pixel`: XOR with it inverts the
+    /// subset's indices (`7 - i`) in a packed 48-bit index word.
+    flip: [u64; 2],
 }
 
 impl Members {
@@ -98,6 +101,7 @@ impl Members {
         let mut m = Members {
             idx: [[0; 16]; 2],
             n: [0; 2],
+            flip: [0; 2],
         };
         let mut i = 0;
         while i < 16 {
@@ -105,6 +109,7 @@ impl Members {
             let s = (v & 0x7F) as usize;
             m.idx[s][m.n[s]] = i;
             m.n[s] += 1;
+            m.flip[s] |= 7 << (3 * i);
             assert!((v & 0x80 != 0) == (i == 0 || i == ANCHOR1));
             i += 1;
         }
@@ -119,6 +124,19 @@ static MEMBERS: [Members; 8] = {
     }
     [m(0), m(1), m(2), m(3), m(4), m(5), m(6), m(7)]
 };
+
+/// A fitted shape before its anchor fix-up and packing.
+struct Fit {
+    /// [`SHORTLIST`] position.
+    k: usize,
+    /// Dequantised endpoints `[s0e0, s0e1, s1e0, s1e1]`. Dequantising gives
+    /// `q << 2 | p << 1 | q >> 5`, so these carry the codes and the p-bits.
+    /// Byte 3 is unused and 0.
+    ends: [[u8; 4]; 4],
+    /// Three-bit index per pixel, in pixel order.
+    idx: [u8; 16],
+    err: i64,
+}
 
 pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([u8; 16], i64)> {
     // NOTE: a color-space 2-cluster pre-gate was tried and REVERTED — the
@@ -137,7 +155,7 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
             tot[c] += v;
         }
     }
-    let mut best: Option<([u8; 16], i64)> = None;
+    let mut best: Option<Fit> = None;
     let mut best_err = err_limit;
     for (k, &part) in SHORTLIST.iter().enumerate() {
         let tbl = &P2[part as usize];
@@ -170,22 +188,22 @@ pub(super) fn try_bc7_mode1(pixels: &[[u8; 4]; 16], err_limit: i64) -> Option<([
         if est * 2 >= best_err {
             continue;
         }
-        if let Some((bits, err)) = fit_partition(pixels, k, best_err) {
-            if err < best_err {
-                best_err = err;
-                best = Some((bits, err));
+        if let Some(fit) = fit_partition(pixels, k, best_err) {
+            if fit.err < best_err {
+                best_err = fit.err;
+                best = Some(fit);
             }
         }
     }
-    best
+    // Only the last improving shape is ever emitted, so only it is packed.
+    best.map(|fit| (pack(&fit), fit.err))
 }
 
 /// `k` is a [`SHORTLIST`] position.
-fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<([u8; 16], i64)> {
+fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<Fit> {
     let members = &MEMBERS[k & 7];
 
-    let mut q = [[[0u8; 3]; 2]; 2]; // [subset][endpoint][chan]
-    let mut pbits = [0u8; 2];
+    let mut ends = [[0u8; 4]; 4];
     let mut indices = [0u8; 16];
     let mut total_err = 0i64;
 
@@ -216,12 +234,13 @@ fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<([u
         }
         // Abort budget: whatever the other subset hasn't spent yet.
         let budget = (err_limit - total_err).clamp(0, i32::MAX as i64) as i32;
-        let (bq, bp, bidx, berr) = fit_subset(pixels, &idxs[..n], e0, e1, budget);
+        let (be, bidx, berr) = fit_subset(pixels, &idxs[..n], e0, e1, budget);
         if berr == i32::MAX {
             return None; // no p/seed combination stayed under the budget
         }
-        q[s] = bq;
-        pbits[s] = bp;
+        for (e, b) in be.iter().enumerate() {
+            ends[2 * s + e] = [b[0], b[1], b[2], 0];
+        }
         for (k, &i) in idxs.iter().take(n).enumerate() {
             debug_assert!(i < 16);
             indices[i & 15] = bidx[k];
@@ -232,47 +251,33 @@ fn fit_partition(pixels: &[[u8; 4]; 16], k: usize, err_limit: i64) -> Option<([u
         }
     }
 
-    // Anchor constraints: pixel 0 (subset 0) and pixel 15 (subset 1) need
-    // index MSB 0; W3 symmetry keeps recon identical under swap+invert.
-    for &(s, anchor) in &[(0usize, 0usize), (1, ANCHOR1)] {
-        debug_assert!(anchor < 16);
-        if indices[anchor & 15] >= 4 {
-            q[s].swap(0, 1);
-            // `n` counts members of one subset of a sixteen-pixel block, so the
-            // clamp is a no-op — and it is what lets every `idxs[..n]` below drop
-            // its slice bounds check.
-            let (idxs, n) = (&members.idx[s], members.n[s].min(16));
-            for &i in idxs.iter().take(n) {
-                debug_assert!(i < 16);
-                indices[i & 15] = 7 - indices[i & 15];
-            }
-        }
-    }
-
-    Some((pack(SHORTLIST[k & 7], &q, &pbits, &indices), total_err))
+    Some(Fit {
+        k,
+        ends,
+        idx: indices,
+        err: total_err,
+    })
 }
 
-/// Fit one subset: both shared p-bits, per-channel ±1 quantizer search,
-/// W3 index fit, one LS refit round.
+/// Fit one subset: both shared p-bits, nearest 6-bit codes, W3 index fit, one
+/// LS refit round. Returns the dequantised endpoints, the indices in member
+/// order and the error.
 fn fit_subset(
     pixels: &[[u8; 4]; 16],
     idxs: &[usize],
     e0: [u8; 3],
     e1: [u8; 3],
     budget: i32,
-) -> ([[u8; 3]; 2], u8, [u8; 16], i32) {
-    let mut best_q = [[0u8; 3]; 2];
-    let mut best_p = 0u8;
+) -> ([[u8; 3]; 2], [u8; 16], i32) {
+    let mut best_ends = [[0u8; 3]; 2];
     let mut best_idx = [0u8; 16];
     let mut best_err = i32::MAX;
     let mut seeds = [(e0, e1); 2];
     for pass in 0..2 {
         let (s0, s1) = seeds[pass];
         for p in 0..2u8 {
-            let q0 = quantize6p(s0, p);
-            let q1 = quantize6p(s1, p);
-            let c0 = unquant6p(q0, p);
-            let c1 = unquant6p(q1, p);
+            let c0 = unquant6p(quantize6p(s0, p), p);
+            let c1 = unquant6p(quantize6p(s1, p), p);
             let mut pal = [[0u8; 3]; 8];
             for (k, &w) in W3.iter().enumerate() {
                 for c in 0..3 {
@@ -303,8 +308,7 @@ fn fit_subset(
             }
             if err < best_err {
                 best_err = err;
-                best_q = [q0, q1];
-                best_p = p;
+                best_ends = [c0, c1];
                 best_idx = idx;
             }
         }
@@ -319,7 +323,7 @@ fn fit_subset(
             }
         }
     }
-    (best_q, best_p, best_idx, best_err)
+    (best_ends, best_idx, best_err)
 }
 
 fn ls_endpoints(
@@ -388,28 +392,48 @@ fn unquant6p(q: [u8; 3], p: u8) -> [u8; 3] {
     ]
 }
 
-// Hot kernel: the indexed loop is the instruction-count-tuned form; not
-// restructured for a style lint.
-#[allow(clippy::needless_range_loop)]
-fn pack(part: u8, q: &[[[u8; 3]; 2]; 2], pbits: &[u8; 2], indices: &[u8; 16]) -> [u8; 16] {
-    let mut bw = BitWriter::default();
-    bw.write_bits(0, 1);
-    bw.write_bits(1, 1); // mode 1
-    bw.write_bits(part as u32, 6);
-    for c in 0..3 {
-        for s in 0..2 {
-            for e in 0..2 {
-                bw.write_bits(q[s][e][c] as u32, 6);
-            }
-        }
+/// Eight 3-bit indices, one per byte, gathered into the low 24 bits.
+#[inline]
+fn gather3(v: [u8; 8]) -> u64 {
+    let x = u64::from_le_bytes(v);
+    let x = (x | x >> 5) & 0x003F_003F_003F_003F;
+    let x = (x | x >> 10) & 0x0000_0FFF_0000_0FFF;
+    (x | x >> 20) & 0x00FF_FFFF
+}
+
+/// Anchor fix-up and bit packing. Layout from bit 0: mode `10`, 6-bit shape,
+/// 24 endpoint bits per channel (`s0e0 s0e1 s1e0 s1e1`), two p-bits, then the
+/// indices with the top bit of both anchors left out.
+fn pack(fit: &Fit) -> [u8; 16] {
+    let k = fit.k & 7;
+    let (mut e, flip) = (fit.ends, &MEMBERS[k].flip);
+    let [lo, hi] = [0, 8].map(|o| {
+        let mut v = [0u8; 8];
+        v.copy_from_slice(&fit.idx[o..o + 8]);
+        gather3(v)
+    });
+    let mut ix = lo | hi << 24;
+    // Anchor constraints: pixel 0 (subset 0) and pixel 15 (subset 1) need index
+    // MSB 0; W3 symmetry keeps recon identical under swap+invert.
+    if ix & 4 != 0 {
+        ix ^= flip[0];
+        e.swap(0, 1);
     }
-    bw.write_bits(pbits[0] as u32, 1);
-    bw.write_bits(pbits[1] as u32, 1);
-    for (i, &v) in indices.iter().enumerate() {
-        let bits = if i == 0 || i == ANCHOR1 { 2 } else { 3 };
-        bw.write_bits(v as u32, bits);
+    if ix >> 47 != 0 {
+        ix ^= flip[1];
+        e.swap(2, 3);
     }
-    bw.into_array()
+    // Bits 2 and 47 are now zero: close the first gap, the second is the top.
+    let ix = (ix & 3) | (ix >> 3) << 2;
+    let chan = |c: usize| {
+        let q = |j: usize| (e[j][c] >> 2) as u64;
+        q(0) | q(1) << 6 | q(2) << 12 | q(3) << 18
+    };
+    let b = chan(2);
+    let p = |j: usize| (e[j][0] >> 1 & 1) as u64;
+    let low = 2 | (SHORTLIST[k] as u64) << 2 | chan(0) << 8 | chan(1) << 32 | b << 56;
+    let high = b >> 8 | p(0) << 16 | p(2) << 17 | ix << 18;
+    (low as u128 | (high as u128) << 64).to_le_bytes()
 }
 
 #[cfg(test)]
@@ -461,6 +485,90 @@ mod tests {
                 assert_eq!(v & 0x80 != 0, i == 0 || i == ANCHOR1, "shape {part}");
             }
             assert_eq!(seen, m.n, "shape {part}");
+        }
+    }
+
+    /// The field-by-field writer [`pack`] replaces, kept as its oracle.
+    #[allow(clippy::needless_range_loop)]
+    fn pack_fields(
+        part: u8,
+        q: &[[[u8; 3]; 2]; 2],
+        pbits: &[u8; 2],
+        indices: &[u8; 16],
+    ) -> [u8; 16] {
+        let mut bw = BitWriter::default();
+        bw.write_bits(0, 1);
+        bw.write_bits(1, 1); // mode 1
+        bw.write_bits(part as u32, 6);
+        for c in 0..3 {
+            for s in 0..2 {
+                for e in 0..2 {
+                    bw.write_bits(q[s][e][c] as u32, 6);
+                }
+            }
+        }
+        bw.write_bits(pbits[0] as u32, 1);
+        bw.write_bits(pbits[1] as u32, 1);
+        for (i, &v) in indices.iter().enumerate() {
+            let bits = if i == 0 || i == ANCHOR1 { 2 } else { 3 };
+            bw.write_bits(v as u32, bits);
+        }
+        bw.into_array()
+    }
+
+    fn pack_oracle(fit: &Fit) -> [u8; 16] {
+        let m = &MEMBERS[fit.k];
+        let mut q = [[[0u8; 3]; 2]; 2];
+        for (j, e) in fit.ends.iter().enumerate() {
+            q[j / 2][j % 2] = [e[0] >> 2, e[1] >> 2, e[2] >> 2];
+        }
+        let pbits = [fit.ends[0][0] >> 1 & 1, fit.ends[2][0] >> 1 & 1];
+        let mut idx = fit.idx;
+        for (s, anchor) in [(0, 0), (1, ANCHOR1)] {
+            if idx[anchor] >= 4 {
+                q[s].swap(0, 1);
+                for &i in &m.idx[s][..m.n[s]] {
+                    idx[i] = 7 - idx[i];
+                }
+            }
+        }
+        pack_fields(SHORTLIST[fit.k], &q, &pbits, &idx)
+    }
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    #[test]
+    fn pack_matches_field_writer() {
+        let mut next = rng(0x51ed_270b_9f3a_6c11);
+        for case in 0..80_000usize {
+            let p = [next() as u8 & 1, next() as u8 & 1];
+            let mut ends = [[0u8; 4]; 4];
+            for (j, e) in ends.iter_mut().enumerate() {
+                let r = next().to_le_bytes();
+                for c in 0..3 {
+                    e[c] = unquant6p_chan(r[c] & 63, p[j / 2]);
+                }
+            }
+            let mut idx = [0u8; 16];
+            let r = next();
+            for (i, v) in idx.iter_mut().enumerate() {
+                *v = (r >> (3 * i)) as u8 & 7;
+            }
+            let fit = Fit {
+                k: case % 8,
+                ends,
+                idx,
+                err: 0,
+            };
+            assert_eq!(pack(&fit), pack_oracle(&fit), "case {case}");
         }
     }
 }
