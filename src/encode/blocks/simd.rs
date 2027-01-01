@@ -33,14 +33,16 @@ pub(super) mod lattice;
 /// with the low four bits of each index, and a 3-bit index is always in range —
 /// and the error is the usual widen/subtract/`madd` chain. Exact: every step is
 /// integer and the total is a sum, so lane order does not matter.
-#[cfg(target_arch = "x86_64")]
+///
+/// Test oracle only: the encoders keep the error the index selection returns.
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(super) fn alpha_fixed_sse_avx2(samples: &[u8; 16], palette: &[u8; 8], bits: u64) -> i32 {
     debug_assert!(has_avx2());
     // SAFETY: AVX2 guaranteed by dispatch (debug-asserted above).
     unsafe { alpha_fixed_sse_avx2_impl(samples, palette, bits) }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn alpha_fixed_sse_avx2_impl(samples: &[u8; 16], palette: &[u8; 8], bits: u64) -> i32 {
     use std::arch::x86_64::*;

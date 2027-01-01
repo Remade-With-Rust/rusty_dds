@@ -47,9 +47,20 @@ fn sample_minmax_scalar(samples: &[u8; 16]) -> (u8, u8) {
 pub(super) fn encode_alpha_block_fast_u(samples: [u8; 16]) -> [u8; 8] {
     let (lo, hi) = sample_minmax(&samples);
     if lo == hi {
-        return pack_alpha_indices(hi, lo, &alpha_palette4_u(hi, lo), &samples);
+        return constant_alpha_block(hi);
     }
-    pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &samples)
+    pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &samples).0
+}
+
+/// The block of a constant channel: both endpoints `v`, every index 0.
+///
+/// Entries 0 to 5 of the 4-lerp palette of `(v, v)` are all `v`, so entry 0 is
+/// the first exact match for every sample. (Signed: samples 127 and 128 share
+/// the snorm value 0, one unorm step from the entry at most, and the 0 and 255
+/// sentinels are never that close to them.)
+#[inline]
+fn constant_alpha_block(v: u8) -> [u8; 8] {
+    [v, v, 0, 0, 0, 0, 0, 0]
 }
 
 // ---------------------------------------------------------------------------
@@ -85,21 +96,15 @@ pub(super) fn encode_alpha_block(samples: [u8; 16], signed: bool) -> [u8; 8] {
 
 pub(super) fn encode_alpha_block_flat(samples: [u8; 16], signed: bool) -> [u8; 8] {
     if signed {
-        let mut vals = [0i32; 16];
-        let mut lo = 127i32;
-        let mut hi = -127i32;
-        for (i, &s) in samples.iter().enumerate() {
-            let v = unorm_u8_to_snorm_i32(s);
-            vals[i] = v;
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
+        let (lo, hi) = snorm_minmax(&samples);
         if lo == hi {
-            return pack_alpha_indices_s(hi, lo, &alpha_palette4_s(hi, lo), &samples);
+            return constant_alpha_block(hi as i8 as u8);
         }
-        let mut best = pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &samples);
-        let mut best_err = alpha_sse_s(&samples, &best);
-        consider_alpha_s(lo, hi, &samples, &mut best, &mut best_err);
+        let (mut best, mut best_err) =
+            pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &samples);
+        if best_err != 0 {
+            consider_alpha_s(lo, hi, &samples, &mut best, &mut best_err);
+        }
         best
     } else {
         encode_alpha_block_fast_u(samples)
@@ -109,21 +114,35 @@ pub(super) fn encode_alpha_block_flat(samples: [u8; 16], signed: bool) -> [u8; 8
 pub(super) fn encode_alpha_block_unsigned(samples: [u8; 16]) -> [u8; 8] {
     let (lo, hi) = sample_minmax(&samples);
     if lo == hi {
-        return pack_alpha_indices(hi, lo, &alpha_palette4_u(hi, lo), &samples);
+        return constant_alpha_block(hi);
     }
 
-    let mut best = pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &samples);
-    let mut best_err = alpha_sse_u(&samples, &best);
+    let (mut best, mut best_err) = pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &samples);
+    // Every later step only replaces `best` on a strictly smaller error.
+    if best_err == 0 {
+        return best;
+    }
     consider_alpha_u(lo, hi, &samples, &mut best, &mut best_err);
     let span = hi as i32 - lo as i32;
 
     let fast = quality_is_fast();
-    let (n_unique, uniq) = unique_values_u_capped(&samples, 5);
+    // Fast reads neither the count nor the values.
+    let (n_unique, uniq) = if fast {
+        (0, [0u8; 16])
+    } else {
+        unique_values_u_capped(&samples, 5)
+    };
     // Unique-pairs: skip in Fast; skip when dual already near-perfect; full exhaust only ≤4 uniques
     // (5-uniques only when residual still high after dual).
     if !fast && n_unique <= 5 {
         if best_err > 4 && (n_unique <= 4 || best_err > 16) {
-            consider_unique_pairs_u(&samples, &uniq[..n_unique], &mut best, &mut best_err);
+            consider_unique_pairs_u(
+                &samples,
+                &uniq[..n_unique],
+                (lo, hi),
+                &mut best,
+                &mut best_err,
+            );
         }
     } else if !fast && n_unique > 5 && span > 4 {
         let a_hi = (hi as i32 - 1) as u8;
@@ -201,12 +220,15 @@ pub(super) fn unique_values_u_capped(samples: &[u8; 16], cap: usize) -> (usize, 
 pub(super) fn consider_unique_pairs_u(
     samples: &[u8; 16],
     uniq: &[u8],
+    (lo, hi): (u8, u8),
     best: &mut [u8; 8],
     best_err: &mut i32,
 ) {
+    let is_end = |v| v == lo || v == hi;
     for i in 0..uniq.len() {
         for j in 0..uniq.len() {
-            if i == j {
+            // The extremes were scored as the two seeds, in both orders.
+            if i == j || (is_end(uniq[i]) && is_end(uniq[j])) {
                 continue;
             }
             consider_alpha_u(uniq[i], uniq[j], samples, best, best_err);
@@ -626,6 +648,13 @@ pub(super) fn unorm_u8_to_snorm_i32(u: u8) -> i32 {
     (((u as i32) * 253 + 127) / 254 - 127).clamp(-127, 127)
 }
 
+/// Min and max of the samples in SNORM. The conversion is monotone, so it maps
+/// the byte extremes onto the snorm ones.
+fn snorm_minmax(samples: &[u8; 16]) -> (i32, i32) {
+    let (lo, hi) = sample_minmax(samples);
+    (unorm_u8_to_snorm_i32(lo), unorm_u8_to_snorm_i32(hi))
+}
+
 /// SNORM i32 → UNORM u8 LUT (index = s + 127 for s in [-127, 127]).
 pub(super) const SNORM_TO_UNORM: [u8; 255] = {
     let mut t = [0u8; 255];
@@ -705,31 +734,40 @@ pub(super) fn encode_alpha_block_signed_presweep(
 ) -> ([u8; 8], i32, i32, i32, i32, usize) {
     // Search endpoints in SNORM, but score (and assign indices) by UNORM recon —
     // the bake-off PSNR is UNORM after snorm→unorm, not SNORM-domain SSE.
-    let mut vals = [0i32; 16];
-    let mut lo = 127i32;
-    let mut hi = -127i32;
-    for (i, &s) in samples.iter().enumerate() {
-        let v = unorm_u8_to_snorm_i32(s);
-        vals[i] = v;
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
+    let (lo, hi) = snorm_minmax(&samples);
     if lo == hi {
-        let b = pack_alpha_indices_s(hi, lo, &alpha_palette4_s(hi, lo), &samples);
-        let err = alpha_sse_s(&samples, &b);
-        return (b, err, lo, hi, 0, 1);
+        let u = snorm_i32_to_unorm_u8(hi) as i32;
+        let err = samples.iter().map(|&s| (u - s as i32).pow(2)).sum();
+        return (constant_alpha_block(hi as i8 as u8), err, lo, hi, 0, 1);
     }
 
-    let mut best = pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &samples);
-    let mut best_err = alpha_sse_s(&samples, &best);
+    let (mut best, mut best_err) =
+        pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &samples);
+    // Every later step only replaces `best` on a strictly smaller error. The
+    // unique count is read by the harvest alone, which skips these blocks.
+    if best_err == 0 {
+        return (best, 0, lo, hi, hi - lo, 0);
+    }
+    let vals = samples.map(unorm_u8_to_snorm_i32);
     consider_alpha_s(lo, hi, &samples, &mut best, &mut best_err);
     let span = hi - lo;
 
     let fast = quality_is_fast();
-    let (n_unique, uniq) = unique_values_s_capped(&vals, 5);
+    // Fast reads neither the count nor the values.
+    let (n_unique, uniq) = if fast {
+        (0, [0i32; 16])
+    } else {
+        unique_values_s_capped(&vals, 5)
+    };
     if !fast && n_unique <= 5 {
         if best_err > 4 && (n_unique <= 4 || best_err > 16) {
-            consider_unique_pairs_s(&samples, &uniq[..n_unique], &mut best, &mut best_err);
+            consider_unique_pairs_s(
+                &samples,
+                &uniq[..n_unique],
+                (lo, hi),
+                &mut best,
+                &mut best_err,
+            );
         }
     } else if !fast && n_unique > 5 && span > 4 {
         consider_alpha_s(hi - 1, lo + 1, &samples, &mut best, &mut best_err);
@@ -799,12 +837,15 @@ pub(super) fn unique_values_s_capped(vals: &[i32; 16], cap: usize) -> (usize, [i
 pub(super) fn consider_unique_pairs_s(
     samples: &[u8; 16],
     uniq: &[i32],
+    (lo, hi): (i32, i32),
     best: &mut [u8; 8],
     best_err: &mut i32,
 ) {
+    let is_end = |v| v == lo || v == hi;
     for i in 0..uniq.len() {
         for j in 0..uniq.len() {
-            if i == j {
+            // The extremes were scored as the two seeds, in both orders.
+            if i == j || (is_end(uniq[i]) && is_end(uniq[j])) {
                 continue;
             }
             consider_alpha_s(uniq[i], uniq[j], samples, best, best_err);
@@ -1041,6 +1082,7 @@ pub(super) fn ls_alpha_endpoints_s(vals: &[i32; 16], block: &[u8; 8]) -> Option<
     Some((super::round_clamp_snorm(e0), super::round_clamp_snorm(e1)))
 }
 
+#[cfg(test)]
 pub(super) fn alpha_sse_u(samples: &[u8; 16], block: &[u8; 8]) -> i32 {
     let a0 = block[0];
     let a1 = block[1];
@@ -1057,12 +1099,10 @@ pub(super) fn alpha_sse_u(samples: &[u8; 16], block: &[u8; 8]) -> i32 {
     alpha_fixed_sse_scalar(samples, &palette, bits)
 }
 
-/// Kept OUT of line: the fallback arm of an AVX2 dispatch.
-#[cold]
-#[inline(never)]
 // Hot kernel: the indexed loop is the instruction-count-tuned form; not
 // restructured for a style lint.
 #[allow(clippy::needless_range_loop)]
+#[cfg(test)]
 fn alpha_fixed_sse_scalar(samples: &[u8; 16], palette: &[u8; 8], bits: u64) -> i32 {
     let mut err = 0i32;
     for i in 0..16 {
@@ -1073,6 +1113,7 @@ fn alpha_fixed_sse_scalar(samples: &[u8; 16], palette: &[u8; 8], bits: u64) -> i
     err
 }
 
+#[cfg(test)]
 pub(super) fn alpha_sse_s(samples: &[u8; 16], block: &[u8; 8]) -> i32 {
     let a0 = block[0] as i8 as i32;
     let a1 = block[1] as i8 as i32;
@@ -1096,7 +1137,12 @@ pub(super) fn alpha_sse_s(samples: &[u8; 16], block: &[u8; 8]) -> i32 {
     alpha_fixed_sse_scalar(samples, &pal_u, bits)
 }
 
-pub(super) fn pack_alpha_indices(a0: u8, a1: u8, palette: &[u8; 8], samples: &[u8; 16]) -> [u8; 8] {
+pub(super) fn pack_alpha_indices(
+    a0: u8,
+    a1: u8,
+    palette: &[u8; 8],
+    samples: &[u8; 16],
+) -> ([u8; 8], i32) {
     // Sixteen samples against eight entries by |p - s|, first minimum wins.
     //
     // That is character-for-character what `alpha_select_avx2` does, and what
@@ -1106,19 +1152,19 @@ pub(super) fn pack_alpha_indices(a0: u8, a1: u8, palette: &[u8; 8], samples: &[u
     // lowest-index tie-break: byte-identical, and the shared oracle already
     // guards the kernel.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    let indices = if simd::has_avx2() {
-        simd::alpha_select_avx2(palette, samples).0
+    let (indices, err) = if simd::has_avx2() {
+        simd::alpha_select_avx2(palette, samples)
     } else {
-        alpha_select_scalar(palette, samples).0
+        alpha_select_scalar(palette, samples)
     };
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-    let indices = alpha_select_scalar(palette, samples).0;
+    let (indices, err) = alpha_select_scalar(palette, samples);
     let mut out = [0u8; 8];
     out[0] = a0;
     out[1] = a1;
     let bits = pack_index_bits(&indices);
     write_index_bits(&mut out, bits);
-    out
+    (out, err)
 }
 
 /// Nearest-palette index per sample, and the resulting SSE.
@@ -1156,7 +1202,7 @@ pub(super) fn pack_alpha_indices_s(
     a1: i32,
     palette: &[i32; 8],
     samples: &[u8; 16],
-) -> [u8; 8] {
+) -> ([u8; 8], i32) {
     let mut pal_u = [0u8; 8];
     for (i, &p) in palette.iter().enumerate() {
         pal_u[i] = snorm_i32_to_unorm_u8(p);
@@ -1164,19 +1210,19 @@ pub(super) fn pack_alpha_indices_s(
     // 16 samples x 8 entries of |pu - s| with a running argmin — one vector
     // pass, same first-minimum tie-break. See `simd::alpha_select_avx2`.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    let indices = if simd::has_avx2() {
-        simd::alpha_select_avx2(&pal_u, samples).0
+    let (indices, err) = if simd::has_avx2() {
+        simd::alpha_select_avx2(&pal_u, samples)
     } else {
-        alpha_select_scalar(&pal_u, samples).0
+        alpha_select_scalar(&pal_u, samples)
     };
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-    let indices = alpha_select_scalar(&pal_u, samples).0;
+    let (indices, err) = alpha_select_scalar(&pal_u, samples);
     let mut out = [0u8; 8];
     out[0] = a0 as i8 as u8;
     out[1] = a1 as i8 as u8;
     let bits = pack_index_bits(&indices);
     write_index_bits(&mut out, bits);
-    out
+    (out, err)
 }
 
 pub(super) fn alpha_palette6_u(max_v: u8, min_v: u8) -> [u8; 8] {
@@ -1288,4 +1334,64 @@ pub(super) fn alpha_palette4_s(max_v: i32, min_v: i32) -> [i32; 8] {
         -127,
         127,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every constant block, and the one mixed block that is constant in SNORM.
+    #[test]
+    fn constant_alpha_block_matches_the_fit() {
+        for v in 0..=255u8 {
+            let want = pack_alpha_indices(v, v, &alpha_palette4_u(v, v), &[v; 16]);
+            assert_eq!((constant_alpha_block(v), 0), want);
+            let s = unorm_u8_to_snorm_i32(v);
+            let want = pack_alpha_indices_s(s, s, &alpha_palette4_s(s, s), &[v; 16]).0;
+            assert_eq!(constant_alpha_block(s as i8 as u8), want);
+        }
+        for bits in 0..=u16::MAX {
+            let px = std::array::from_fn(|i| 127 + (bits >> i & 1) as u8);
+            let (want, err) = pack_alpha_indices_s(0, 0, &alpha_palette4_s(0, 0), &px);
+            assert_eq!(constant_alpha_block(0), want);
+            let got = encode_alpha_block_signed_presweep(px);
+            assert_eq!((got.0, got.1), (want, err));
+        }
+    }
+
+    /// The error the index selection reports is the error of the packed block.
+    #[test]
+    fn pack_error_is_the_block_sse() {
+        let mut state = 0x0a1f_a5ee_d001_9c3bu64;
+        for case in 0..40_000u32 {
+            let px: [u8; 16] = std::array::from_fn(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                match case % 3 {
+                    0 => state as u8,
+                    1 => (case as u8).wrapping_add(state as u8 % 24),
+                    _ => [0, 127, 128, 255][state as usize % 4],
+                }
+            });
+            // Equal endpoints decode as 4-lerp, which is not this palette.
+            let (lo, hi) = sample_minmax(&px);
+            let (block, err) = pack_alpha_indices(hi, lo, &alpha_palette6_u(hi, lo), &px);
+            if lo != hi {
+                assert_eq!(err, alpha_sse_u(&px, &block));
+            }
+            let (lo, hi) = snorm_minmax(&px);
+            let (block, err) = pack_alpha_indices_s(hi, lo, &alpha_palette6_s(hi, lo), &px);
+            if lo != hi {
+                assert_eq!(err, alpha_sse_s(&px, &block));
+            }
+        }
+    }
+
+    #[test]
+    fn snorm_conversion_is_monotone() {
+        for u in 1..=255u8 {
+            assert!(unorm_u8_to_snorm_i32(u - 1) <= unorm_u8_to_snorm_i32(u));
+        }
+    }
 }
