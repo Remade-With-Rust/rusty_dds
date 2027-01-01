@@ -376,7 +376,7 @@ fn load_png_as_rgba(path: &Path, role: &str) -> Result<(u32, u32, Vec<u8>), Stri
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
+    let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let w = info.width;
     let h = info.height;

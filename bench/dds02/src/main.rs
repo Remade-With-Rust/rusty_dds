@@ -42,7 +42,7 @@ use std::time::Instant;
 fn load_png(path: &Path) -> (u32, u32, Vec<u8>) {
     let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path:?}: {e}"))));
     let mut r = dec.read_info().unwrap();
-    let mut buf = vec![0; r.output_buffer_size().expect("png too large")];
+    let mut buf = vec![0; r.output_buffer_size()];
     let info = r.next_frame(&mut buf).unwrap();
     let (w, h) = (info.width, info.height);
     let px = (w * h) as usize;

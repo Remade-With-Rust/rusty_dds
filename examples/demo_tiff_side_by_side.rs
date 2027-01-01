@@ -479,13 +479,13 @@ fn run_dxtex_roundtrip(
 
 fn load_tiff_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut dec = tiff::decoder::Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut dec = tiff::Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
     let color = dec.colortype().map_err(|e| e.to_string())?;
     let img = dec.read_image().map_err(|e| e.to_string())?;
 
-    use tiff::decoder::DecodingResult;
     use tiff::ColorType;
+    use tiff::DecodingResult;
 
     let rgba = match (color, img) {
         (ColorType::RGB(8), DecodingResult::U8(data)) => {
@@ -542,8 +542,7 @@ fn write_sample_tiff(path: &Path) -> Result<(), String> {
         }
     }
     let file = File::create(path).map_err(|e| e.to_string())?;
-    let mut enc =
-        tiff::encoder::TiffEncoder::new(BufWriter::new(file)).map_err(|e| e.to_string())?;
+    let mut enc = tiff::TiffEncoder::new(BufWriter::new(file)).map_err(|e| e.to_string())?;
     enc.write_image::<tiff::encoder::colortype::RGB8>(W, H, &rgb)
         .map_err(|e| e.to_string())?;
     Ok(())

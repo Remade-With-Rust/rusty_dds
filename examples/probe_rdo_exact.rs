@@ -8,11 +8,11 @@ fn main() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let p = root.join("corpus/raw_crytif/bumpSign.tif");
     let f = std::fs::File::open(&p).expect("tif");
-    let mut dec = tiff::decoder::Decoder::new(BufReader::new(f)).unwrap();
+    let mut dec = tiff::Decoder::new(BufReader::new(f)).unwrap();
     let (w, h) = dec.dimensions().unwrap();
     let img = dec.read_image().unwrap();
     let rgba: Vec<u8> = match img {
-        tiff::decoder::DecodingResult::U8(v) => v,
+        tiff::DecodingResult::U8(v) => v,
         _ => panic!("expected u8"),
     };
     assert_eq!(rgba.len(), (w * h * 4) as usize);

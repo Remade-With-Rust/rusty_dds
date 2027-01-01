@@ -54,7 +54,7 @@ pub fn exercise(data: &[u8]) {
             }
         }
     }
-    #[cfg(feature = "ktx2-zstd")]
+    #[cfg(any(feature = "ktx2-zstd", feature = "ktx2-zlib"))]
     if let Ok(v) = astc::ktx::ktx2_inflate(data) {
         let _ = Ktx2View::parse(&v);
     }

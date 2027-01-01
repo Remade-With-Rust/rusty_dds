@@ -588,13 +588,14 @@ impl Ktx2View<'_> {
     }
 }
 
-/// Rewrite a Zstandard-supercompressed KTX 2.0 file (scheme 2) as an
-/// uncompressed one (scheme 0) that [`Ktx2View::parse`] reads. Each level is
-/// inflated with the pure-Rust `rusty_zstd`, bounded by the size the header
-/// geometry implies (a level that inflates to any other size is an error).
-/// Uncompressed input is returned unchanged.
-#[cfg(feature = "ktx2-zstd")]
-#[cfg_attr(docsrs, doc(cfg(feature = "ktx2-zstd")))]
+/// Rewrite a supercompressed KTX 2.0 file as an uncompressed one (scheme 0)
+/// that [`Ktx2View::parse`] reads. Zstandard (scheme 2) needs the feature
+/// `ktx2-zstd`, zlib (scheme 3) needs `ktx2-zlib`; without its feature a scheme
+/// is [`Error::UnsupportedFormat`]. Each level is inflated bounded by the size
+/// the header geometry implies (a level that inflates to any other size is an
+/// error). Uncompressed input is returned unchanged.
+#[cfg(any(feature = "ktx2-zstd", feature = "ktx2-zlib"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "ktx2-zstd", feature = "ktx2-zlib"))))]
 pub fn ktx2_inflate(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     if bytes.len() < 80 || bytes[..12] != KTX2_ID {
         return Err(Error::BadMagicNumber);
@@ -603,7 +604,9 @@ pub fn ktx2_inflate(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     if scheme == 0 {
         return Ok(bytes.to_vec());
     }
-    if scheme != 2 {
+    if !matches!(scheme, 2 if cfg!(feature = "ktx2-zstd"))
+        && !matches!(scheme, 3 if cfg!(feature = "ktx2-zlib"))
+    {
         return Err(Error::UnsupportedFormat);
     }
     let vk = le32(bytes, 12)?;
@@ -634,7 +637,6 @@ pub fn ktx2_inflate(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     out[44..48].copy_from_slice(&0u32.to_le_bytes());
     // No supercompression global data for scheme 0.
     out[64..80].copy_from_slice(&[0u8; 16]);
-    let opts = rusty_zstd::DecompressOptions::default();
     // Smallest level first, as the specification orders them; 16-byte aligned.
     for l in (0..levels).rev() {
         let base = 80 + 24 * l as usize;
@@ -649,11 +651,29 @@ pub fn ktx2_inflate(bytes: &[u8]) -> Result<Vec<u8>, Error> {
             out.push(0);
         }
         let new_off = out.len() as u64;
-        // Inflate straight onto the end of the output: no per-level buffer to
-        // copy from. The cap counts only this level's bytes, and the frame's
-        // back-references cannot reach the bytes already in `out`.
-        let got = rusty_zstd::decompress_into_with_limit(&mut out, src, opts, need)
-            .map_err(|e| Error::InvalidField(format!("KTX2 level {l} zstd: {e:?}")))?;
+        let got = match scheme {
+            // Inflate straight onto the end of the output: no per-level buffer
+            // to copy from. The cap counts only this level's bytes, and the
+            // frame's back-references cannot reach the bytes already in `out`.
+            #[cfg(feature = "ktx2-zstd")]
+            2 => rusty_zstd::decompress_into_with_limit(
+                &mut out,
+                src,
+                rusty_zstd::DecompressOptions::default(),
+                need,
+            )
+            .map_err(|e| Error::InvalidField(format!("KTX2 level {l} zstd: {e:?}")))?,
+            // The output grows with what the stream really holds, up to `need`:
+            // a header that claims a huge surface allocates nothing by itself.
+            #[cfg(feature = "ktx2-zlib")]
+            3 => {
+                let level = rusty_zlib::decompress_to_vec_zlib_with_limit(src, need)
+                    .map_err(|e| Error::InvalidField(format!("KTX2 level {l} zlib: {e}")))?;
+                out.extend_from_slice(&level);
+                level.len()
+            }
+            _ => return Err(Error::UnsupportedFormat),
+        };
         if got != need {
             return Err(Error::InvalidField(format!(
                 "KTX2 level {l} inflates to {got}, layout needs {need}"

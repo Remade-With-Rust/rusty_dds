@@ -28,7 +28,7 @@ arbitrary = { version = "1", features = ["derive"] }
 
 [dependencies.rusty_dds]
 path = ".."
-features = ["decode", "encode", "astc", "ktx2-zstd"]
+features = ["decode", "encode", "astc", "ktx2-zstd", "ktx2-zlib"]
 
 [profile.release]
 debug = 1

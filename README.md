@@ -357,6 +357,8 @@ rusty_dds = "0.11"
 | `decode` | yes | `decode_rgba8`, `decode_rgba_f32` (every format: BC6H, BCn, float / 16-bit / packed uncompressed), `bcdec_rs` |
 | `encode` | yes | `encode_from_rgba8`, `encode_bc6h_uf16`, `EncodeLayout`, `EncodeQuality`, opt-in RDO |
 | `simd` | yes | AVX2 encode and decode kernels — runtime-detected, scalar fallback, **byte-identical output**. Turn it off for a build the compiler proves contains no `unsafe`. |
+| `ktx2-zstd` | **no** | Opens Zstandard-compressed KTX2 files (`astc::ktx::ktx2_inflate`) through `rusty_zstd`. Needs Rust 1.85. |
+| `ktx2-zlib` | **no** | Opens zlib-compressed KTX2 files, same function, through `rusty_zlib`. Needs Rust 1.75. |
 | `tuning` | **no** | Development only. Re-opens the frozen encoder constants to `RUSTY_DDS_*` environment overrides for campaign sweeps. Never ship with it on — output would stop being a pure function of its inputs. |
 
 Always on: container R/W, zero-copy `DdsView`, `SubresourceId` / `surface()`,

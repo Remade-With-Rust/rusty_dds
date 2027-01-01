@@ -79,7 +79,8 @@ fn main() {
             let layout = EncodeLayout::flat_2d(content, *w, *h).with_rdo(Rdo::lambda(lam));
             let dds = Dds::encode_from_rgba8(rgba, layout).expect("encode");
             total_raw += dds.data.len();
-            total_deflate += miniz_oxide::deflate::compress_to_vec(&dds.data, 8).len();
+            total_deflate +=
+                rusty_zlib::compat::miniz::deflate::compress_to_vec(&dds.data, 8).len();
             let img = dds
                 .decode_rgba8(SubresourceId::mip_layer(0, 0))
                 .expect("decode");
@@ -114,7 +115,7 @@ fn load_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = png::Decoder::new(BufReader::new(f));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png too large")?];
+    let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(info.buffer_size());
     let rgba = match info.color_type {
@@ -129,10 +130,10 @@ fn load_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 fn load_tiff_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    use tiff::decoder::DecodingResult;
     use tiff::ColorType;
+    use tiff::DecodingResult;
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut dec = tiff::decoder::Decoder::new(BufReader::new(f)).map_err(|e| e.to_string())?;
+    let mut dec = tiff::Decoder::new(BufReader::new(f)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
     let ct = dec.colortype().map_err(|e| e.to_string())?;
     let img = dec.read_image().map_err(|e| e.to_string())?;
@@ -179,7 +180,7 @@ fn per_map(maps: &[(String, u32, u32, Vec<u8>)]) {
         for lam in lams {
             let layout = EncodeLayout::flat_2d(content, *w, *h).with_rdo(Rdo::lambda(lam));
             let dds = Dds::encode_from_rgba8(rgba, layout).unwrap();
-            let z = miniz_oxide::deflate::compress_to_vec(&dds.data, 8).len();
+            let z = rusty_zlib::compat::miniz::deflate::compress_to_vec(&dds.data, 8).len();
             let img = dds.decode_rgba8(SubresourceId::mip_layer(0, 0)).unwrap();
             let mut sse = 0.0f64;
             let mut n = 0usize;

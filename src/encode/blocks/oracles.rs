@@ -16,7 +16,7 @@ mod ceiling_probe {
         let mut dec = png::Decoder::new(std::io::BufReader::new(f));
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = dec.read_info().unwrap();
-        let mut buf = vec![0u8; reader.output_buffer_size().expect("png too large")];
+        let mut buf = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut buf).unwrap();
         buf.truncate(info.buffer_size());
         let (w, h) = (info.width as usize, info.height as usize);
@@ -74,10 +74,10 @@ mod ceiling_probe {
     }
 
     fn load_tiff_gray(path: &str) -> Option<(usize, usize, Vec<u8>)> {
-        use tiff::decoder::DecodingResult;
         use tiff::ColorType;
+        use tiff::DecodingResult;
         let f = std::fs::File::open(path).ok()?;
-        let mut dec = tiff::decoder::Decoder::new(std::io::BufReader::new(f)).ok()?;
+        let mut dec = tiff::Decoder::new(std::io::BufReader::new(f)).ok()?;
         let (w, h) = dec.dimensions().ok()?;
         let ct = dec.colortype().ok()?;
         match (ct, dec.read_image().ok()?) {

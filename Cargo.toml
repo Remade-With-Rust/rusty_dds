@@ -73,6 +73,9 @@ __astc_internals = ["astc"]
 # Read Zstandard-supercompressed KTX 2.0 files (scheme 2) through the pure-Rust
 # `rusty_zstd`. Raises the MSRV to 1.85 when enabled.
 ktx2-zstd = ["astc", "dep:rusty_zstd"]
+# Read zlib-supercompressed KTX 2.0 files (scheme 3) through the pure-Rust
+# `rusty_zlib`. Raises the MSRV to 1.75 when enabled.
+ktx2-zlib = ["astc", "dep:rusty_zlib"]
 # AVX2 twins of the hot encode kernels (runtime-detected, scalar fallback,
 # byte-identical output either way). Off => zero `unsafe` in the crate.
 simd = []
@@ -92,6 +95,9 @@ bcdec_rs = { version = "0.2", optional = true }
 # KTX 2.0 Zstandard supercompression (feature `ktx2-zstd`, off by default).
 # Pure Rust; its MSRV is 1.85, so the feature raises the MSRV to 1.85.
 rusty_zstd = { version = "0.5.11", optional = true, default-features = false, features = ["alloc"] }
+# KTX 2.0 zlib supercompression (feature `ktx2-zlib`, off by default).
+# Pure Rust; its MSRV is 1.75, so the feature raises the MSRV to 1.75.
+rusty_zlib = { version = "0.1.6", optional = true, default-features = false, features = ["rust-allocator"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
@@ -101,12 +107,15 @@ ddsfile = "0.6"
 # (#12): image-rs's DDS crate (MIT OR Apache-2.0). Dev-only, never shipped.
 dds = { version = "=0.2.0", default-features = false }
 serde_json = "1"
-tiff = { version = "0.11", default-features = true }
+# Image readers for the harnesses: the house forks, whose zlib is `rusty_zlib`.
+tiff = { package = "rusty_tiff", version = "0.1.15" }
 # BC6H decode-oracle for tests (same crate/version the decode feature uses).
 bcdec_rs = "0.2"
-# Pure-Rust deflate for the RDO rate harness (rate metric = zip/p4k channel).
-miniz_oxide = "0.9"
-png = "0.18"
+# Deflate for the RDO rate harness (rate metric = zip/p4k channel), and the
+# compressor of the KTX 2.0 zlib tests. `miniz-compat` writes the same bytes as
+# the miniz_oxide the published RDO sizes were measured with.
+rusty_zlib = { version = "0.1.6", features = ["miniz-compat"] }
+png = { package = "rusty_png", version = "0.3.3" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18"
 
