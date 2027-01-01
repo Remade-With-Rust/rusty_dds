@@ -11,7 +11,7 @@ use std::arch::x86_64::*;
 
 #[cfg(test)]
 use super::bc6h::Halves;
-use super::bc6h::{gather_clamped, pack_block, quantize10_for_half, unquantize_pair, W4};
+use super::bc6h::{gather_clamped, pack_block, unquantize_pair, W4};
 
 /// `(64 - w, w)` for the sixteen palette weights, as `madd` operand pairs.
 static W4_PAIRS: [i16; 32] = {
@@ -66,26 +66,22 @@ pub(super) unsafe fn encode_slice_avx2(rgba: &[f32], w: usize, h: usize, out: &m
 unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
     let (r, g, b, ends) = halves_lanes(p, stride);
     let px = [r, g, b];
-    let quantize = |t: __m128i| {
-        let mut e = [0u16; 8];
-        _mm_storeu_si128(e.as_mut_ptr() as *mut __m128i, t);
-        let q = |v: u16| quantize10_for_half(v as i32);
-        ([q(e[0]), q(e[1]), q(e[2])], [q(e[4]), q(e[5]), q(e[6])])
-    };
-    let (mut qw, mut qx) = quantize(ends);
+    let mut q = quantize_lanes(ends);
     // Equal extremes in r, g and b: one colour, all indices 0.
-    let same = _mm_cmpeq_epi16(ends, _mm_unpackhi_epi64(ends, ends));
-    if _mm_movemask_epi8(same) & 0x3F == 0x3F {
+    if same_rgb(ends, _mm_unpackhi_epi64(ends, ends)) & 0x3F == 0x3F {
+        let (qw, qx) = split(q);
         pack_block(qw, qx, &[0; 16], out);
         return;
     }
 
     // The seed pair, then its refit if that is a strict improvement. Any error
     // beats the initial one, so the seed is always taken.
-    let (mut cw, mut cx) = (qw, qx);
+    let swap = |q: __m128i| _mm_shuffle_epi32(q, 0x4E);
+    let mut cand = q;
     let (mut idx, mut err) = (_mm256_setzero_si256(), i64::MAX);
     loop {
-        let uq = unquantize_pair(cw, cx);
+        let (qw, qx) = split(cand);
+        let uq = unquantize_pair(qw, qx);
         let pal = palette_lanes(_mm_loadu_si128(uq.as_ptr() as *const __m128i));
         let (mut ci, e) = fit_lanes(px, pal);
         if e >= err {
@@ -94,11 +90,11 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
         // Pixel 0's index has no top bit: swap the endpoints and invert
         // (`15 - v` is `v ^ 15`) when it is set.
         if _mm_cvtsi128_si32(_mm256_castsi256_si128(ci)) & 8 != 0 {
-            std::mem::swap(&mut cw, &mut cx);
+            cand = swap(cand);
             ci = _mm256_xor_si256(ci, _mm256_set1_epi16(15));
         }
         let refit = err != i64::MAX;
-        (qw, qx, idx, err) = (cw, cx, ci, e);
+        (q, idx, err) = (cand, ci, e);
         if refit || e == 0 {
             break;
         }
@@ -106,8 +102,8 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
         let Some(t) = solve_lanes(px, idx) else {
             break;
         };
-        (cw, cx) = quantize(t);
-        if (cw, cx) == (qw, qx) || (cw, cx) == (qx, qw) {
+        cand = quantize_lanes(t);
+        if same_rgb(cand, q) == 0x3F3F || same_rgb(cand, swap(q)) == 0x3F3F {
             break;
         }
     }
@@ -122,7 +118,50 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
         bytes.as_mut_ptr() as *mut __m128i,
         _mm_or_si128(even, _mm_slli_epi16(odd, 8)),
     );
+    let (qw, qx) = split(q);
     pack_block(qw, qx, &bytes, out);
+}
+
+/// Byte mask of equal r, g, b lanes in each half; the unused fourth lanes are
+/// left out, so all equal is `0x3F3F`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn same_rgb(a: __m128i, b: __m128i) -> i32 {
+    _mm_movemask_epi8(_mm_cmpeq_epi16(a, b)) & 0x3F3F
+}
+
+/// An endpoint register as the two scalar triples.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn split(q: __m128i) -> ([i32; 3], [i32; 3]) {
+    let mut e = [0u16; 8];
+    _mm_storeu_si128(e.as_mut_ptr() as *mut __m128i, q);
+    let [a, b, c, _, d, e, f, _] = e.map(i32::from);
+    ([a, b, c], [d, e, f])
+}
+
+/// `super::bc6h::quantize10_for_half` on eight `u16` targets.
+///
+/// # Exactness
+///
+/// `(t * 33826) >> 20` is `t / 31` up to 34966, and the quotient is discarded
+/// above 31805. The range tests are signed: a target of 32768 or more reads as
+/// negative, fails `> 23` and becomes 0, which is the scalar's result for
+/// everything above 31805.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_lanes(t: __m128i) -> __m128i {
+    let q = _mm_srli_epi16(_mm_mulhi_epu16(t, _mm_set1_epi16(33826u16 as i16)), 4);
+    let q = _mm_max_epi16(q, _mm_set1_epi16(1));
+    let q = _mm_min_epi16(q, _mm_set1_epi16(1022));
+    // 1022 - (-1): the top pin.
+    let q = _mm_sub_epi16(q, _mm_cmpgt_epi16(t, _mm_set1_epi16(31720)));
+    let q = _mm_and_si128(q, _mm_cmpgt_epi16(t, _mm_set1_epi16(23)));
+    _mm_andnot_si128(_mm_cmpgt_epi16(t, _mm_set1_epi16(31805)), q)
 }
 
 /// Sixteen RGBA f32 pixels, rows `stride` floats apart, to UF16 half bits:
@@ -597,6 +636,25 @@ mod oracle {
             // SAFETY: AVX2 checked above.
             let got = unsafe { fit_avx2(&halves, &pal) };
             assert_eq!(got, bc6h::fit_scalar(&halves, &pal), "case {case}");
+        }
+    }
+
+    /// Every `u16` target, in every lane.
+    #[test]
+    fn quantize_matches_scalar() {
+        if !avx2() {
+            return;
+        }
+        for t in 0..=u16::MAX {
+            let v: [u16; 8] = std::array::from_fn(|i| t.wrapping_add(i as u16 * 7919));
+            let mut got = [0u16; 8];
+            // SAFETY: AVX2 checked above; both arrays hold one register.
+            unsafe {
+                let q = quantize_lanes(_mm_loadu_si128(v.as_ptr() as *const __m128i));
+                _mm_storeu_si128(got.as_mut_ptr() as *mut __m128i, q);
+            }
+            let want = v.map(|t| bc6h::quantize10_for_half(t as i32) as u16);
+            assert_eq!(got, want, "{v:?}");
         }
     }
 }
