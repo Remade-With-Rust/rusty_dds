@@ -189,6 +189,92 @@ pub(super) unsafe fn palette_avx2(uq: &[u16; 8], pal: &mut Halves) {
     }
 }
 
+/// Sixteen pixels against a sixteen-entry palette; returns the index of each
+/// pixel as a 16-bit lane, in the pixels' order, and the block's SSE. The
+/// palette is in [`palette_lanes`] order.
+///
+/// # Exactness
+///
+/// Half bits are at most 31743, so a channel difference fits `i16` and two
+/// squares sum below 2^31 in one `madd`. Three reach 3.03e9, which fits `u32`:
+/// the sums are compared unsigned and only the total over the block is widened.
+/// `min(best, e) == best` is `best <= e`, so an index moves only on a strict
+/// improvement and ties keep the lowest entry, as in the scalar scan.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fit_lanes(px: [__m256i; 3], pal: [__m256i; 3]) -> (__m256i, i64) {
+    let zero = _mm256_setzero_si256();
+    let rg0 = _mm256_unpacklo_epi16(px[0], px[1]);
+    let rg1 = _mm256_unpackhi_epi16(px[0], px[1]);
+    let b0 = _mm256_unpacklo_epi16(px[2], zero);
+    let b1 = _mm256_unpackhi_epi16(px[2], zero);
+
+    // Each entry as an (r, g) and a (b, 0) dword, in entry order.
+    let mut prg = [0i32; 16];
+    let mut pb = [0i32; 16];
+    let d = prg.as_mut_ptr() as *mut __m256i;
+    _mm256_storeu_si256(d, _mm256_unpacklo_epi16(pal[0], pal[1]));
+    _mm256_storeu_si256(d.add(1), _mm256_unpackhi_epi16(pal[0], pal[1]));
+    let d = pb.as_mut_ptr() as *mut __m256i;
+    _mm256_storeu_si256(d, _mm256_unpacklo_epi16(pal[2], zero));
+    _mm256_storeu_si256(d.add(1), _mm256_unpackhi_epi16(pal[2], zero));
+
+    let sse = |crg: __m256i, cb: __m256i, rg: __m256i, b: __m256i| {
+        let drg = _mm256_sub_epi16(crg, rg);
+        let db = _mm256_sub_epi16(cb, b);
+        _mm256_add_epi32(_mm256_madd_epi16(drg, drg), _mm256_madd_epi16(db, db))
+    };
+    let (crg, cb) = (_mm256_set1_epi32(prg[0]), _mm256_set1_epi32(pb[0]));
+    let mut best0 = sse(crg, cb, rg0, b0);
+    let mut best1 = sse(crg, cb, rg1, b1);
+    let (mut idx0, mut idx1) = (zero, zero);
+    for k in 1..16 {
+        let (crg, cb) = (_mm256_set1_epi32(prg[k]), _mm256_set1_epi32(pb[k]));
+        let kv = _mm256_set1_epi32(k as i32);
+        let n0 = _mm256_min_epu32(best0, sse(crg, cb, rg0, b0));
+        let n1 = _mm256_min_epu32(best1, sse(crg, cb, rg1, b1));
+        idx0 = _mm256_blendv_epi8(kv, idx0, _mm256_cmpeq_epi32(n0, best0));
+        idx1 = _mm256_blendv_epi8(kv, idx1, _mm256_cmpeq_epi32(n1, best1));
+        best0 = n0;
+        best1 = n1;
+    }
+
+    let low = _mm256_set1_epi64x(0xFFFF_FFFF);
+    let wide = |v: __m256i| _mm256_add_epi64(_mm256_and_si256(v, low), _mm256_srli_epi64(v, 32));
+    let s = _mm256_add_epi64(wide(best0), wide(best1));
+    let s = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+    let s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
+    (_mm256_packs_epi32(idx0, idx1), _mm_cvtsi128_si64(s))
+}
+
+/// [`fit_lanes`] over arrays in pixel and entry order.
+///
+/// # Safety
+///
+/// AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn fit_avx2(halves: &Halves, pal: &Halves) -> ([u8; 16], i64) {
+    let load = |v: &[i16; 16]| _mm256_loadu_si256(v.as_ptr() as *const __m256i);
+    let entries = |v: &[i16; 16]| _mm256_permute4x64_epi64(load(v), 0xD8);
+    let (idx, err) = fit_lanes(
+        [load(&halves[0]), load(&halves[1]), load(&halves[2])],
+        [entries(&pal[0]), entries(&pal[1]), entries(&pal[2])],
+    );
+    let mut out = [0u8; 16];
+    _mm_storeu_si128(
+        out.as_mut_ptr() as *mut __m128i,
+        _mm_packus_epi16(
+            _mm256_castsi256_si128(idx),
+            _mm256_extracti128_si256(idx, 1),
+        ),
+    );
+    (out, err)
+}
+
 #[cfg(test)]
 mod oracle {
     use super::super::bc6h;
