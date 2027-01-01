@@ -11,7 +11,7 @@ use std::arch::x86_64::*;
 
 #[cfg(test)]
 use super::bc6h::Halves;
-use super::bc6h::{gather_clamped, pack_block, W4};
+use super::bc6h::{gather_clamped, W4};
 
 /// `(64 - w, w)` for the sixteen palette weights, as `madd` operand pairs.
 static W4_PAIRS: [i16; 32] = {
@@ -70,8 +70,7 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
     // Equal extremes in r, g and b: one colour, all indices 0.
     let same = _mm_cmpeq_epi16(ends, _mm_unpackhi_epi64(ends, ends));
     if _mm_movemask_epi8(same) & 0x3F == 0x3F {
-        let (qw, qx) = split(q);
-        pack_block(qw, qx, &[0; 16], out);
+        pack_lanes(q, _mm256_setzero_si256(), out);
         return;
     }
 
@@ -110,28 +109,43 @@ unsafe fn encode_block(p: *const f32, stride: usize, out: &mut [u8]) {
         }
     }
 
-    // Even pixels | odd pixels to bytes in pixel order.
+    pack_lanes(q, idx, out);
+}
+
+/// `super::bc6h::pack_block` from the endpoint register `[qw r, g, b, _, qx r,
+/// g, b, _]` and the 16-bit index lanes in the module's pixel order.
+///
+/// # Layout
+///
+/// Five mode bits, six 10-bit endpoints from bit 5, then the indices. The last
+/// endpoint ends at bit 65, pixel 0 takes three bits there, and pixel `i` takes
+/// four at `64 + 4 * i`: the nibble string of the indices with its lowest
+/// nibble doubled, plus the endpoint's top bit.
+///
+/// # Safety
+///
+/// AVX2; `out` holds 16 bytes, endpoints are below 1024, indices below 16 and
+/// pixel 0's below 8.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_lanes(q: __m128i, idx: __m256i, out: &mut [u8]) {
+    debug_assert!(out.len() >= 16);
+    // Per endpoint [r + g * 1024, b] in 32-bit lanes, closed up to
+    // `(r | g << 10 | b << 20) << 5`.
+    let e = _mm_madd_epi16(q, _mm_setr_epi16(1, 1024, 1, 0, 1, 1024, 1, 0));
+    let e = _mm_srli_epi64(_mm_sllv_epi32(e, _mm_setr_epi32(12, 0, 12, 0)), 7);
+    let (e0, e1) = (_mm_cvtsi128_si64(e) as u64, _mm_extract_epi64(e, 1) as u64);
     let (even, odd) = (
         _mm256_castsi256_si128(idx),
         _mm256_extracti128_si256(idx, 1),
     );
-    let mut bytes = [0u8; 16];
-    _mm_storeu_si128(
-        bytes.as_mut_ptr() as *mut __m128i,
-        _mm_or_si128(even, _mm_slli_epi16(odd, 8)),
-    );
-    let (qw, qx) = split(q);
-    pack_block(qw, qx, &bytes, out);
-}
-
-/// An endpoint register as the two scalar triples.
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn split(q: __m128i) -> ([i32; 3], [i32; 3]) {
-    let mut e = [0u16; 8];
-    _mm_storeu_si128(e.as_mut_ptr() as *mut __m128i, q);
-    let [a, b, c, _, d, e, f, _] = e.map(i32::from);
-    ([a, b, c], [d, e, f])
+    let pairs = _mm_or_si128(even, _mm_slli_epi16(odd, 4));
+    let n = _mm_cvtsi128_si64(_mm_packus_epi16(pairs, pairs)) as u64;
+    let low = e0 | (e1 << 30) | 0b00011;
+    let high = (n + (n & 7)) | (e1 >> 34);
+    let d = out.as_mut_ptr() as *mut u64;
+    d.write_unaligned(low.to_le());
+    d.add(1).write_unaligned(high.to_le());
 }
 
 /// `super::bc6h::quantize10_for_half` on eight `u16` targets; returns the
@@ -619,6 +633,47 @@ mod oracle {
                 let got = unsafe { solve_avx2(&halves, &idx) };
                 assert_eq!(got, want, "case {case} {halves:?} {idx:?}");
             }
+        }
+    }
+
+    /// Every endpoint value in every field and every index at every pixel, over
+    /// random surroundings.
+    #[test]
+    fn pack_matches_scalar() {
+        if !avx2() {
+            return;
+        }
+        let mut state = 0x6bc6_9ac4_0000_0005u64;
+        for case in 0..200_000usize {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) as u16
+            };
+            // The unused fourth lanes hold noise.
+            let mut q: [u16; 8] = std::array::from_fn(|i| match i {
+                3 | 7 => next(),
+                _ => next() % 1024,
+            });
+            q[[0, 1, 2, 4, 5, 6][case % 6]] = (case / 6 % 1024) as u16;
+            let mut idx: [u8; 16] = std::array::from_fn(|_| (next() % 16) as u8);
+            idx[case % 16] = (case / 16 % 16) as u8;
+            idx[0] &= 7;
+            let lanes: [u16; 16] =
+                std::array::from_fn(|i| idx[if i < 8 { 2 * i } else { 2 * i - 15 }] as u16);
+            let e = q.map(i32::from);
+            let (mut got, mut want) = ([0u8; 16], [0u8; 16]);
+            bc6h::pack_block([e[0], e[1], e[2]], [e[4], e[5], e[6]], &idx, &mut want);
+            // SAFETY: AVX2 checked above; each array holds one register.
+            unsafe {
+                pack_lanes(
+                    _mm_loadu_si128(q.as_ptr() as *const __m128i),
+                    _mm256_loadu_si256(lanes.as_ptr() as *const __m256i),
+                    &mut got,
+                );
+            }
+            assert_eq!(got, want, "{q:?} {idx:?}");
         }
     }
 
