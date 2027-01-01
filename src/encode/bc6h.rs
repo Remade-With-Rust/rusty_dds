@@ -327,6 +327,14 @@ pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
         }
     }
 
+    // One colour: both endpoints quantize alike, so all sixteen palette entries
+    // are equal, every index is 0, and the refit's determinant is 0.
+    if lo == hi {
+        let q = hi.map(quantize10_for_half);
+        pack_block(q, q, &[0; 16], out);
+        return;
+    }
+
     // Seed: per-channel min/max, then one LS refit round in the half domain.
     let (mut qw, mut qx, mut idx, err) = try_pair(&halves, hi, lo);
     if err > 0 {
@@ -337,9 +345,13 @@ pub(crate) fn encode_block_uf16(pixels: &[[f32; 4]; 16], out: &mut [u8]) {
             }
         }
     }
+    pack_block(qw, qx, &idx, out);
+}
 
-    // Pack: 5 mode bits (0b00011 LSB-first), 6x10-bit endpoints, 63 index
-    // bits (pixel 0 gets 3).
+/// Pack: 5 mode bits (0b00011 LSB-first), 6x10-bit endpoints, 63 index bits
+/// (pixel 0 gets 3).
+#[inline]
+fn pack_block(qw: [i32; 3], qx: [i32; 3], idx: &[u8; 16], out: &mut [u8]) {
     let mut bits = Bits::default();
     bits.push(0b00011, 5);
     bits.push(qw[0] as u64, 10);
@@ -549,6 +561,214 @@ mod round_oracle {
                 "x = {x:?} ({:#x})",
                 x.to_bits()
             );
+        }
+    }
+}
+
+/// The straightforward encoder, kept as the oracle for every shortcut and
+/// kernel above: candidate search per endpoint, f64 least squares, two full
+/// scalar fits, no early outs.
+#[cfg(test)]
+mod reference {
+    use super::{f32_to_half_uf16, half_from_interp, round_clamp_bc6h, unquantize10, Bits, W4};
+
+    pub(super) type Pixels = [[i32; 3]; 16];
+
+    pub(super) fn quantize(target_half: i32) -> i32 {
+        let est = target_half / 31;
+        let mut best_q = 0;
+        let mut best_e = i64::MAX;
+        for q in (est - 2).max(0)..=(est + 2).min(1023) {
+            let h = half_from_interp(unquantize10(q));
+            let e = ((h - target_half) as i64).pow(2);
+            if e < best_e {
+                best_e = e;
+                best_q = q;
+            }
+        }
+        best_q
+    }
+
+    pub(super) fn palette(qw: [i32; 3], qx: [i32; 3]) -> Pixels {
+        let uw = qw.map(unquantize10);
+        let ux = qx.map(unquantize10);
+        let mut pal = [[0i32; 3]; 16];
+        for (k, &w) in W4.iter().enumerate() {
+            for c in 0..3 {
+                pal[k][c] = half_from_interp((uw[c] * (64 - w) + ux[c] * w + 32) >> 6);
+            }
+        }
+        pal
+    }
+
+    pub(super) fn fit(halves: &Pixels, pal: &Pixels) -> ([u8; 16], i64) {
+        let mut idx = [0u8; 16];
+        let mut err = 0i64;
+        for (i, px) in halves.iter().enumerate() {
+            let mut be = i64::MAX;
+            for (k, p) in pal.iter().enumerate() {
+                let e: i64 = (0..3).map(|c| ((p[c] - px[c]) as i64).pow(2)).sum();
+                if e < be {
+                    be = e;
+                    idx[i] = k as u8;
+                }
+            }
+            err += be;
+        }
+        (idx, err)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn try_pair(
+        halves: &Pixels,
+        e0: [i32; 3],
+        e1: [i32; 3],
+    ) -> ([i32; 3], [i32; 3], [u8; 16], i64) {
+        let (mut qw, mut qx) = (e0.map(quantize), e1.map(quantize));
+        let (mut idx, err) = fit(halves, &palette(qw, qx));
+        if idx[0] > 7 {
+            std::mem::swap(&mut qw, &mut qx);
+            idx = idx.map(|v| 15 - v);
+        }
+        (qw, qx, idx, err)
+    }
+
+    pub(super) fn ls_endpoints(
+        halves: &Pixels,
+        indices: &[u8; 16],
+    ) -> Option<([i32; 3], [i32; 3])> {
+        let (mut a00, mut a01, mut a11) = (0f64, 0f64, 0f64);
+        let mut b0 = [0f64; 3];
+        let mut b1 = [0f64; 3];
+        for (i, px) in halves.iter().enumerate() {
+            let w = W4[indices[i] as usize] as f64 / 64.0;
+            let u = 1.0 - w;
+            a00 += u * u;
+            a01 += u * w;
+            a11 += w * w;
+            for c in 0..3 {
+                let x = px[c] as f64;
+                b0[c] += u * x;
+                b1[c] += w * x;
+            }
+        }
+        let det = a00 * a11 - a01 * a01;
+        if det.abs() < 1e-6 {
+            return None;
+        }
+        let mut e0 = [0i32; 3];
+        let mut e1 = [0i32; 3];
+        for c in 0..3 {
+            e0[c] = round_clamp_bc6h((a11 * b0[c] - a01 * b1[c]) / det);
+            e1[c] = round_clamp_bc6h((a00 * b1[c] - a01 * b0[c]) / det);
+        }
+        Some((e0, e1))
+    }
+
+    pub(super) fn encode_block(pixels: &[[f32; 4]; 16]) -> [u8; 16] {
+        let halves: Pixels = pixels.map(|p| [p[0], p[1], p[2]].map(|v| f32_to_half_uf16(v) as i32));
+        let mut lo = [i32::MAX; 3];
+        let mut hi = [0i32; 3];
+        for p in &halves {
+            for c in 0..3 {
+                lo[c] = lo[c].min(p[c]);
+                hi[c] = hi[c].max(p[c]);
+            }
+        }
+        let (mut qw, mut qx, mut idx, err) = try_pair(&halves, hi, lo);
+        if err > 0 {
+            if let Some((r0, r1)) = ls_endpoints(&halves, &idx) {
+                let cand = try_pair(&halves, r0, r1);
+                if cand.3 < err {
+                    (qw, qx, idx, _) = cand;
+                }
+            }
+        }
+        let mut bits = Bits::default();
+        bits.push(0b00011, 5);
+        for q in qw.iter().chain(&qx) {
+            bits.push(*q as u64, 10);
+        }
+        bits.push(idx[0] as u64, 3);
+        for &v in &idx[1..] {
+            bits.push(v as u64, 4);
+        }
+        bits.into_array()
+    }
+
+    pub(super) fn encode_slice(rgba: &[f32], w: usize, h: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for by in 0..h.div_ceil(4) {
+            for bx in 0..w.div_ceil(4) {
+                let px = std::array::from_fn(|i| {
+                    let x = (bx * 4 + i % 4).min(w - 1);
+                    let y = (by * 4 + i / 4).min(h - 1);
+                    std::array::from_fn(|c| rgba[(y * w + x) * 4 + c])
+                });
+                out.extend_from_slice(&encode_block(&px));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod slice_oracle {
+    use super::{encode_slice_uf16, reference};
+
+    /// The shipped encoder against the reference, over block shapes that reach
+    /// every shortcut: flat, two-colour, near-flat, smooth, noisy, subnormal,
+    /// near-maximum, raw bit patterns (NaN, infinities, negatives), and sizes
+    /// that leave partial blocks.
+    #[test]
+    fn slice_matches_reference() {
+        let mut state = 0x6bc6_1234_9999_2026u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state >> 16
+        };
+        for case in 0..1_500u64 {
+            let (w, h) = if case % 3 == 0 {
+                (1 + next() as usize % 13, 1 + next() as usize % 13)
+            } else {
+                (16, 16)
+            };
+            let mut px = vec![1f32; w * h * 4];
+            for by in (0..h).step_by(4) {
+                for bx in (0..w).step_by(4) {
+                    let kind = next() % 11;
+                    let scale = ((next() % 3400) as f32 / 100.0 - 17.0).exp2();
+                    let a: [f32; 3] =
+                        std::array::from_fn(|_| scale * (1.0 + (next() % 1000) as f32 / 500.0));
+                    for y in by..(by + 4).min(h) {
+                        for x in bx..(bx + 4).min(w) {
+                            let odd = (x + y) & 1;
+                            for c in 0..3 {
+                                let f = (next() % 65_536) as f32 / 65_536.0;
+                                px[(y * w + x) * 4 + c] = match kind {
+                                    0 => a[c],
+                                    1 => a[(c + odd) % 3],
+                                    2 => a[c] * (1.0 + f * 0.004),
+                                    3 => a[c] * (1.0 + f * 0.05),
+                                    4 => a[c] * (1.0 + f),
+                                    5 => a[c] * (1.0 + (x % 4 + y % 4) as f32 * 0.1),
+                                    6 => (f * 34.0 - 17.0).exp2(),
+                                    7 => f * 2e-7,
+                                    8 => 60_000.0 + f * 9_000.0,
+                                    9 => a[c] * if f < 0.1 { 30.0 } else { 1.0 },
+                                    _ => f32::from_bits(next() as u32),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            let want = reference::encode_slice(&px, w, h);
+            let mut got = vec![0u8; want.len()];
+            encode_slice_uf16(&px, w as u32, h as u32, &mut got).unwrap();
+            assert_eq!(got, want, "case {case} {w}x{h}");
         }
     }
 }
