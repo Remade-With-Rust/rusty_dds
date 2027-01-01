@@ -44,20 +44,16 @@ pub(crate) fn encode_bc7_mode6_scored(pixels: [[u8; 4]; 16], out: &mut [u8; 16])
         // One seed set for both modes: at rotation 0 they see the same pixels.
         let seeds = ColorSeeds::new(&pixels);
         if let Some((bits5, err5)) = try_bc7_mode5(&pixels, 0, &seeds, best_err) {
-            if err5 < best_err {
-                best_err = err5;
-                best_bits = bits5;
-            }
+            best_err = err5;
+            best_bits = bits5;
         }
         // Mode 4 (isb 0): 3-bit alpha indices + 6-bit alpha endpoints trade
         // color precision (5-bit) for finer alpha — wins when the alpha
         // gradient needs more steps than mode 5's 2-bit set offers.
         if best_err > 0 {
             if let Some((bits4, err4)) = try_bc7_mode4(&pixels, &seeds, best_err) {
-                if err4 < best_err {
-                    best_err = err4;
-                    best_bits = bits4;
-                }
+                best_err = err4;
+                best_bits = bits4;
             }
         }
     }
@@ -99,10 +95,8 @@ pub(crate) fn encode_bc7_mode6_scored(pixels: [[u8; 4]; 16], out: &mut [u8; 16])
                 // Rotated pixels are different pixels, so this set is its own.
                 let rseeds = ColorSeeds::new(&rotated);
                 if let Some((bits5, err5)) = try_bc7_mode5(&rotated, rot, &rseeds, best_err) {
-                    if err5 < best_err {
-                        best_err = err5;
-                        best_bits = bits5;
-                    }
+                    best_err = err5;
+                    best_bits = bits5;
                 }
             }
         }
@@ -195,6 +189,9 @@ impl ColorSeeds {
 /// 5 loses **95%** and is already beaten after its alpha search **89%** of the
 /// time. Each mode searches the two halves in the opposite order, so each gets
 /// to skip the other half.
+///
+/// `Some` therefore means "strictly better than the incumbent": the block is
+/// packed only when it is going to be used.
 pub(super) fn try_bc7_mode5(
     pixels: &[[u8; 4]; 16],
     rotation: u8,
@@ -247,6 +244,9 @@ pub(super) fn try_bc7_mode5(
     let (c_ep0, c_ep1, c_idx) = best_c;
 
     let err = c_err as i64 + a_err as i64;
+    if err >= err_limit {
+        return None;
+    }
     Some((
         pack_bc7_mode5(rotation, c_ep0, c_ep1, a_ep0, a_ep1, &c_idx, &a_idx),
         err,
@@ -332,6 +332,9 @@ pub(super) fn try_bc7_mode4(
     }
 
     let err = c_err as i64 + a_err as i64;
+    if err >= err_limit {
+        return None;
+    }
     Some((
         pack_bc7_mode4(c_ep0, c_ep1, a_ep0, a_ep1, &c_idx, &a_idx),
         err,
