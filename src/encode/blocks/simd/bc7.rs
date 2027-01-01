@@ -670,6 +670,17 @@ unsafe fn alpha_search_impl<const N: usize>(
     let (mut e0, mut e1, mut err) = (s0, s1, seed_err);
 
     if seed_err > 0 {
+        // Two endpoint steps move no palette entry further than `reach`
+        // (checked over every pair), so no neighbour brings a sample closer
+        // than `d - reach`. If even that total is at the limit, all of them
+        // lose, and so does the seed.
+        if seed_err >= err_limit {
+            let reach = if N == 8 { 9 } else { 2 };
+            let least = _mm256_subs_epu16(d, _mm256_set1_epi16(reach));
+            if sum_epi32(_mm256_madd_epi16(least, least)) >= err_limit {
+                return None;
+            }
+        }
         let samples = _mm_packus_epi16(a, b);
         let (row, col, e) = alpha_neighbours::<N>(samples, s0, s1, top);
         if e < seed_err {
@@ -781,6 +792,14 @@ mod tests {
             let err = want.map_or(0, |f| f.err);
             assert_eq!(alpha_search_avx2::<N>(px, err), None, "N={N} {what}");
             assert_eq!(alpha_search_avx2::<N>(px, err + 1), want, "N={N} {what}");
+            // Limits around it, which the lower bound must not misjudge.
+            for limit in [err / 4, err / 2, err - 1, err + err / 8 + 2, 2 * err + 9] {
+                assert_eq!(
+                    alpha_search_avx2::<N>(px, limit),
+                    want.filter(|f| f.err < limit),
+                    "N={N} limit={limit} {what} {px:?}"
+                );
+            }
             // The older neighbourhood kernel, seeded with the block's range.
             let alpha: [u8; 16] = core::array::from_fn(|i| px[i][3]);
             let (lo, hi) = alpha
@@ -820,6 +839,31 @@ mod tests {
             }
             check_alpha(&px, "random");
         }
+    }
+
+    /// The reach constants of the lower bound, over every endpoint pair.
+    #[test]
+    fn two_endpoint_steps_move_the_palette_at_most_reach() {
+        fn worst(weights: &[u32], top: i32, expand: fn(i32) -> i32) -> i32 {
+            let step = if cfg!(miri) { 17 } else { 1 };
+            let mut worst = 0;
+            for &w in weights {
+                let w = w as i32;
+                let p = |a: i32, b: i32| ((64 - w) * expand(a) + w * expand(b) + 32) >> 6;
+                for a in (0..=top).step_by(step) {
+                    for b in (0..=top).step_by(step) {
+                        for d in 0..25 {
+                            let (x, y) =
+                                ((a + d / 5 - 2).clamp(0, top), (b + d % 5 - 2).clamp(0, top));
+                            worst = worst.max((p(x, y) - p(a, b)).abs());
+                        }
+                    }
+                }
+            }
+            worst
+        }
+        assert!(worst(&scalar::W2, 255, |v| v) <= 2);
+        assert!(worst(&scalar::W3, 63, |v| (v << 2) | (v >> 4)) <= 9);
     }
 
     /// Every alpha range, with the samples spread over it.
