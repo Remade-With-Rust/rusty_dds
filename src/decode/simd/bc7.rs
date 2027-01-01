@@ -22,12 +22,18 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_broadcastq_epi64,
-    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_extracti128_si256,
-    _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_mulhi_epu16, _mm256_mulhrs_epi16,
-    _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set1_epi16, _mm256_setr_epi8,
-    _mm256_shuffle_epi8, _mm_and_si128, _mm_loadu_si128, _mm_mullo_epi16, _mm_or_si128,
-    _mm_packus_epi16, _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128,
+    _mm256_broadcastsi128_si256, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_castsi256_si128,
+    _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_mulhi_epu16,
+    _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16,
+    _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_permutevar_pd, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi32, _mm256_setr_epi64x, _mm256_setr_epi8,
+    _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi32, _mm256_srli_epi64,
+    _mm256_srlv_epi32, _mm256_srlv_epi64, _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
+    _mm_loadu_si128, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_shuffle_epi8,
+    _mm_srli_epi16, _mm_storeu_si128,
 };
+
+use super::super::bcn::{BC7_P2_FIXUP, BC7_P2_SUBSET, BC7_P3_ANCHOR, BC7_P3_SUBSET};
 
 /// Constants that move sixteen bit fields of a block into sixteen word lanes.
 ///
@@ -258,6 +264,392 @@ unsafe fn mode6_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
     );
 }
 
+// ------------------------------------------------- partitioned modes, shared
+
+/// Weight pairs from indices at the top of their lane, pixels in
+/// [`PIXEL_PAIRS`] order.
+///
+/// `scale` turns the lane into the weight with one high multiply: the format's
+/// 3-bit weights are `(i << 13) * 74 >> 16` and its 2-bit ones
+/// `(i << 14) * 86 >> 16`. `255 * w + 64` is then the byte pair `(64 - w, w)`.
+///
+/// # Safety
+///
+/// AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn weight_pairs(top: __m256i, scale: i16) -> __m256i {
+    let w = _mm256_mulhi_epu16(top, _mm256_set1_epi16(scale));
+    _mm256_add_epi16(
+        _mm256_mullo_epi16(w, _mm256_set1_epi16(255)),
+        _mm256_set1_epi16(64),
+    )
+}
+
+const SCALE3: i16 = 74;
+const SCALE2: i16 = 86;
+
+/// Multiplier that widens a `bits`-wide value at the top of a word to eight
+/// bits, its high bits repeated below: `v << (8 - bits) | v >> (2 * bits - 8)`.
+const fn widen(bits: u32) -> u16 {
+    256 + (256 >> bits)
+}
+
+/// Multiplier that turns a lone set bit at `lsb` into 255. Opaque modes feed it
+/// their mode bit, which is always set, so the alpha pair needs no constant.
+const fn opaque(lsb: u32) -> u16 {
+    255 << (16 - lsb)
+}
+
+/// Bits of an index stream at or above the gap left by a short index at pixel
+/// `anchor`, counted with pixel 0 already short. `x + (x & mask)` doubles those
+/// bits, which opens the gap with a zero.
+const fn gap(anchor: u8, bits: u32) -> u64 {
+    !0 << (bits * anchor as u32 + bits - 2)
+}
+
+// ------------------------------------------------------------- modes 1, 3, 7
+
+/// What tells the two-subset modes apart.
+struct TwoSubset {
+    /// Lanes: subset 0 `r0 r1 g0 g1 b0 b1 a0 a1`, then subset 1.
+    endpoints: Fields,
+    /// The p-bit right below each endpoint, or the mode bit for opaque alpha.
+    pbits: Fields,
+    widen: [u16; 16],
+    partition_at: u32,
+    /// First index bit, counted from bit 64.
+    indices_at: u32,
+    indices: Fields,
+    gaps: [u64; 64],
+    scale: i16,
+}
+
+/// `first` is the first endpoint bit, `width` the stored bits per channel,
+/// `pbit_at` the p-bit of each of the four endpoints.
+#[allow(clippy::too_many_arguments)]
+const fn two_subset(
+    mode: u32,
+    first: u32,
+    width: u32,
+    channels: u32,
+    pbit_at: [u32; 4],
+    partition_at: u32,
+    indices_at: u32,
+    bits: u32,
+) -> TwoSubset {
+    let mut e = [(0, 0, 0); 16];
+    let mut p = [(0, 0, 0); 16];
+    let mut w = [widen(width + 1); 16];
+    let mut i = 0;
+    while i < 16 {
+        let (endpoint, channel) = (i / 8 * 2 + i % 2, i % 8 / 2);
+        let lane = i as usize;
+        if channel < channels {
+            e[lane] = (first + width * (4 * channel + endpoint), width, 16 - width);
+            p[lane] = (pbit_at[endpoint as usize], 1, 15 - width);
+        } else {
+            p[lane] = (mode, 1, 15 - width);
+            w[lane] = opaque(15 - width);
+        }
+        i += 1;
+    }
+    let mut gaps = [0; 64];
+    let mut k = 0;
+    while k < 64 {
+        gaps[k] = gap(BC7_P2_FIXUP[k], bits);
+        k += 1;
+    }
+    TwoSubset {
+        endpoints: fields(e),
+        pbits: fields(p),
+        widen: w,
+        partition_at,
+        indices_at,
+        indices: index_fields(0, bits, 16 - bits),
+        gaps,
+        scale: if bits == 3 { SCALE3 } else { SCALE2 },
+    }
+}
+
+static M1: TwoSubset = two_subset(1, 8, 6, 3, [80, 80, 81, 81], 2, 18, 3);
+static M3: TwoSubset = two_subset(3, 10, 7, 3, [94, 95, 96, 97], 4, 34, 2);
+static M7: TwoSubset = two_subset(7, 14, 5, 4, [94, 95, 96, 97], 8, 34, 2);
+
+/// Decode one mode 1 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode1(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode1_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// Decode one mode 3 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode3(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode3_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// Decode one mode 7 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode7(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode7_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode1_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    two_subset_avx2(blk, dst, pitch, &M1);
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode3_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    two_subset_avx2(blk, dst, pitch, &M3);
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode7_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    two_subset_avx2(blk, dst, pitch, &M7);
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn two_subset_avx2(blk: *const u8, dst: *mut u8, pitch: usize, t: &TwoSubset) {
+    let bb = _mm256_broadcastsi128_si256(_mm_loadu_si128(blk as *const __m128i));
+    let lo = (blk as *const u32).read_unaligned();
+    let hi = (blk.add(8) as *const u64).read_unaligned();
+    let partition = ((lo >> t.partition_at) & 63) as usize;
+
+    // Both lanes end up as subset 0's four pairs, then subset 1's.
+    let e = _mm256_or_si256(spread16(bb, &t.endpoints), spread16(bb, &t.pbits));
+    let e = _mm256_mulhi_epu16(e, load_words(&t.widen));
+    let e = _mm256_permute4x64_epi64::<0b10_00_10_00>(_mm256_packus_epi16(e, e));
+    let e = _mm256_castsi256_pd(e);
+
+    let x = hi >> t.indices_at;
+    let x = x + (x & t.gaps[partition]);
+    let x = _mm256_broadcastq_epi64(_mm_cvtsi64_si128(x as i64));
+    let w = weight_pairs(spread16(x, &t.indices), t.scale);
+
+    // `permutevar_pd` picks the lane's low or high half by bit 1 of each
+    // control. The four controls hold pixels 0, 1, 8 and 9 there, and two bits
+    // up are pixels 2, 3, 10 and 11.
+    let s = _mm_cvtsi32_si128(i32::from(BC7_P2_SUBSET[partition]) << 1);
+    let s0 = _mm256_srlv_epi64(_mm256_broadcastq_epi64(s), _mm256_setr_epi64x(0, 1, 8, 9));
+    let s1 = _mm256_srli_epi64::<2>(s0);
+    let s2 = _mm256_srli_epi64::<4>(s0);
+    let s3 = _mm256_srli_epi64::<6>(s0);
+
+    let e0 = _mm256_castpd_si256(_mm256_permutevar_pd(e, s0));
+    let e1 = _mm256_castpd_si256(_mm256_permutevar_pd(e, s1));
+    let e2 = _mm256_castpd_si256(_mm256_permutevar_pd(e, s2));
+    let e3 = _mm256_castpd_si256(_mm256_permutevar_pd(e, s3));
+    let p0 = lerp(e0, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[0])));
+    let p1 = lerp(e1, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[1])));
+    let p2 = lerp(e2, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[2])));
+    let p3 = lerp(e3, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[3])));
+    store_rows(
+        _mm256_packus_epi16(p0, p1),
+        _mm256_packus_epi16(p2, p3),
+        dst,
+        pitch,
+    );
+}
+
+// ---------------------------------------------------------------- modes 0, 2
+
+/// One endpoint of each pair (`half` 0 or 1) in the word lanes of the
+/// three-subset layout: dwords 0-2 are each subset's `r g`, dwords 4-6 its
+/// `b a`. `pbit_at` is the first of the six p-bits, or 0 for none.
+const fn three_subset_lanes(
+    half: u32,
+    mode: u32,
+    first: u32,
+    width: u32,
+    pbit_at: u32,
+) -> (Fields, Fields, [u16; 16]) {
+    let bits = if pbit_at == 0 { width } else { width + 1 };
+    let mut e = [(0, 0, 0); 16];
+    let mut p = [(0, 0, 0); 16];
+    let mut w = [widen(bits); 16];
+    let mut i = 0;
+    while i < 16 {
+        let (subset, channel) = (i / 2 % 4, i % 2 + i / 8 * 2);
+        let lane = i as usize;
+        if subset < 3 && channel < 3 {
+            let endpoint = 2 * subset + half;
+            e[lane] = (first + width * (6 * channel + endpoint), width, 16 - width);
+            if pbit_at != 0 {
+                p[lane] = (pbit_at + endpoint, 1, 15 - width);
+            }
+        } else if subset < 3 {
+            e[lane] = (mode, 1, 16 - width);
+            w[lane] = opaque(16 - width);
+        }
+        i += 1;
+    }
+    (fields(e), fields(p), w)
+}
+
+static M0_LANES: [(Fields, Fields, [u16; 16]); 2] = [
+    three_subset_lanes(0, 0, 5, 4, 77),
+    three_subset_lanes(1, 0, 5, 4, 77),
+];
+static M2_LANES: [(Fields, Fields, [u16; 16]); 2] = [
+    three_subset_lanes(0, 2, 9, 5, 0),
+    three_subset_lanes(1, 2, 9, 5, 0),
+];
+static M0_INDICES: Fields = index_fields(0, 3, 13);
+static M2_INDICES: Fields = index_fields(0, 2, 14);
+
+/// Both gaps of each partition, the lower anchor first so the second mask
+/// counts from a stream that already has the first one.
+const fn three_subset_gaps(bits: u32) -> [[u64; 2]; 64] {
+    let mut t = [[0; 2]; 64];
+    let mut k = 0;
+    while k < 64 {
+        let [a, b] = BC7_P3_ANCHOR[k];
+        let (low, high) = if a < b { (a, b) } else { (b, a) };
+        t[k] = [gap(low, bits), gap(high, bits)];
+        k += 1;
+    }
+    t
+}
+
+static GAPS3: [[u64; 2]; 64] = three_subset_gaps(3);
+static GAPS2: [[u64; 2]; 64] = three_subset_gaps(2);
+
+/// Decode one mode 0 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode0(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode0_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// Decode one mode 2 block; the contract is [`mode6`]'s.
+#[inline]
+pub(in crate::decode) fn mode2(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+    if !fits(blk, out, pitch) {
+        return false;
+    }
+    // SAFETY: as `mode6`.
+    unsafe { mode2_avx2(blk.as_ptr(), out.as_mut_ptr(), pitch) };
+    true
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode0_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    let bb = _mm256_broadcastsi128_si256(_mm_loadu_si128(blk as *const __m128i));
+    let hi = (blk.add(8) as *const u64).read_unaligned();
+    let partition = ((*blk >> 1) & 15) as usize;
+    let [(f0, p0, w0), (f1, p1, w1)] = &M0_LANES;
+    let e0 = _mm256_or_si256(spread16(bb, f0), spread16(bb, p0));
+    let e1 = _mm256_or_si256(spread16(bb, f1), spread16(bb, p1));
+    let e0 = _mm256_mulhi_epu16(e0, load_words(w0));
+    let e1 = _mm256_mulhi_epu16(e1, load_words(w1));
+    let x = hi >> 19;
+    let x = x + (x & GAPS3[partition][0]);
+    let x = x + (x & GAPS3[partition][1]);
+    let x = _mm256_broadcastq_epi64(_mm_cvtsi64_si128(x as i64));
+    let w = weight_pairs(spread16(x, &M0_INDICES), SCALE3);
+    three_subset_avx2(e0, e1, w, partition, dst, pitch);
+}
+
+/// # Safety
+///
+/// As [`mode6_avx2`].
+#[target_feature(enable = "avx2")]
+unsafe fn mode2_avx2(blk: *const u8, dst: *mut u8, pitch: usize) {
+    let bb = _mm256_broadcastsi128_si256(_mm_loadu_si128(blk as *const __m128i));
+    let hi = (blk.add(8) as *const u64).read_unaligned();
+    let partition = (((blk as *const u16).read_unaligned() >> 3) & 63) as usize;
+    let [(f0, _, w0), (f1, _, w1)] = &M2_LANES;
+    let e0 = _mm256_mulhi_epu16(spread16(bb, f0), load_words(w0));
+    let e1 = _mm256_mulhi_epu16(spread16(bb, f1), load_words(w1));
+    let x = hi >> 35;
+    let x = x + (x & GAPS2[partition][0]);
+    let x = x + (x & GAPS2[partition][1]);
+    let x = _mm256_broadcastq_epi64(_mm_cvtsi64_si128(x as i64));
+    let w = weight_pairs(spread16(x, &M2_INDICES), SCALE2);
+    three_subset_avx2(e0, e1, w, partition, dst, pitch);
+}
+
+/// Pick, interpolate and store sixteen pixels. `e0` and `e1` hold bytes in
+/// words, in [`three_subset_lanes`] order.
+///
+/// # Safety
+///
+/// AVX2, and `dst` must be valid for `3 * pitch + 16` bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn three_subset_avx2(
+    e0: __m256i,
+    e1: __m256i,
+    w: __m256i,
+    partition: usize,
+    dst: *mut u8,
+    pitch: usize,
+) {
+    let e = _mm256_or_si256(e0, _mm256_slli_epi16::<8>(e1));
+
+    // `permutevar8x32` reads three bits per dword: the pixel's subset, then
+    // which half of its pairs. The eight controls are pixels 0, 1, 8 and 9
+    // twice over, and four bits up are pixels 2, 3, 10 and 11.
+    let s = _mm256_set1_epi32(BC7_P3_SUBSET[partition] as i32);
+    let s = _mm256_srlv_epi32(s, _mm256_setr_epi32(0, 0, 2, 2, 16, 16, 18, 18));
+    let s = _mm256_and_si256(s, _mm256_set1_epi32(0x3333_3333));
+    let s0 = _mm256_or_si256(s, _mm256_set1_epi64x(0x4444_4444_0000_0000));
+    let s1 = _mm256_srli_epi32::<4>(s0);
+    let s2 = _mm256_srli_epi32::<8>(s0);
+    let s3 = _mm256_srli_epi32::<12>(s0);
+
+    let e0 = _mm256_permutevar8x32_epi32(e, s0);
+    let e1 = _mm256_permutevar8x32_epi32(e, s1);
+    let e2 = _mm256_permutevar8x32_epi32(e, s2);
+    let e3 = _mm256_permutevar8x32_epi32(e, s3);
+    let p0 = lerp(e0, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[0])));
+    let p1 = lerp(e1, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[1])));
+    let p2 = lerp(e2, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[2])));
+    let p3 = lerp(e3, _mm256_shuffle_epi8(w, load(&PIXEL_PAIRS[3])));
+    store_rows(
+        _mm256_packus_epi16(p0, p1),
+        _mm256_packus_epi16(p2, p3),
+        dst,
+        pitch,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::bcn;
@@ -266,13 +658,42 @@ mod tests {
     type Decode = fn(&[u8], &mut [u8], usize) -> bool;
 
     /// `(mode, kernel, scalar decoder)`.
-    const MODES: &[(u32, Decode, Decode)] = &[(6, mode6, bcn::bc7_mode6_block)];
+    const MODES: &[(u32, Decode, Decode)] = &[
+        (0, mode0, bcn::bc7_mode0_block),
+        (1, mode1, bcn::bc7_mode1_block),
+        (2, mode2, bcn::bc7_mode2_block),
+        (3, mode3, bcn::bc7_mode3_block),
+        (6, mode6, bcn::bc7_mode6_block),
+        (7, mode7, bcn::bc7_mode7_block),
+    ];
 
     /// `mulhrs` by 512 is the rounding shift over every sum `lerp` can see.
     #[test]
     fn rounding_shift_is_exact() {
         for v in 0..=255 * 64i32 {
             assert_eq!((((v * 512) >> 14) + 1) >> 1, (v + 32) >> 6);
+        }
+    }
+
+    /// The widening multiply replicates the high bits, and the weight scales
+    /// reproduce the format's weight tables.
+    #[test]
+    fn multipliers_are_exact() {
+        for bits in 4..=8u32 {
+            for v in 0..1u32 << bits {
+                let top = v << (16 - bits);
+                let want = (v << (8 - bits)) | (v << 4 >> (2 * bits - 4));
+                assert_eq!((top * u32::from(widen(bits))) >> 16, want, "{bits} {v}");
+            }
+        }
+        for lsb in 8..16 {
+            assert_eq!((u32::from(opaque(lsb)) << lsb) >> 16, 255);
+        }
+        for (i, w) in [0, 9, 18, 27, 37, 46, 55, 64].into_iter().enumerate() {
+            assert_eq!(((i as i32) << 13) * i32::from(SCALE3) >> 16, w);
+        }
+        for (i, w) in [0, 21, 43, 64].into_iter().enumerate() {
+            assert_eq!(((i as i32) << 14) * i32::from(SCALE2) >> 16, w);
         }
     }
 

@@ -1487,15 +1487,25 @@ pub(crate) fn bc7_fast_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
         return false;
     }
     match blk[0].trailing_zeros() {
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        0 if crate::decode::simd::bc7::mode0(blk, out, pitch) => true,
         0 => bc7_mode0_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        1 if crate::decode::simd::bc7::mode1(blk, out, pitch) => true,
         1 => bc7_mode1_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        2 if crate::decode::simd::bc7::mode2(blk, out, pitch) => true,
         2 => bc7_mode2_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        3 if crate::decode::simd::bc7::mode3(blk, out, pitch) => true,
         3 => bc7_mode3_block(blk, out, pitch),
         4 => bc7_mode4_block(blk, out, pitch),
         5 => bc7_mode5_block(blk, out, pitch),
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
         6 if crate::decode::simd::bc7::mode6(blk, out, pitch) => true,
         6 => bc7_mode6_block(blk, out, pitch),
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        7 if crate::decode::simd::bc7::mode7(blk, out, pitch) => true,
         7 => bc7_mode7_block(blk, out, pitch),
         _ => false,
     }
@@ -1503,7 +1513,7 @@ pub(crate) fn bc7_fast_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
 
 /// Subset assignment for BC7's 64 two-subset partitions: bit `p` set means
 /// pixel `p` (raster order) belongs to subset 1. Derived from the spec table.
-const BC7_P2_SUBSET: [u16; 64] = [
+pub(super) const BC7_P2_SUBSET: [u16; 64] = [
     0xcccc, 0x8888, 0xeeee, 0xecc8, 0xc880, 0xfeec, 0xfec8, 0xec80, 0xc800, 0xffec, 0xfe80, 0xe800,
     0xffe8, 0xff00, 0xfff0, 0xf000, 0xf710, 0x008e, 0x7100, 0x08ce, 0x008c, 0x7310, 0x3100, 0x8cce,
     0x088c, 0x3110, 0x6666, 0x366c, 0x17e8, 0x0ff0, 0x718e, 0x399c, 0xaaaa, 0xf0f0, 0x5a5a, 0x33cc,
@@ -1514,7 +1524,7 @@ const BC7_P2_SUBSET: [u16; 64] = [
 
 /// Pixel index carrying subset 1's fix-up index, per partition. Subset 0's
 /// fix-up is always pixel 0. Both are stored with one bit fewer.
-const BC7_P2_FIXUP: [u8; 64] = [
+pub(super) const BC7_P2_FIXUP: [u8; 64] = [
     15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8,
     2, 2, 8, 8, 2, 2, 15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2,
     2, 15, 15, 15, 15, 15, 2, 2, 15,
@@ -1590,7 +1600,7 @@ fn bc7_p2_index_at(p: usize, fixup: usize, bits: u32) -> (u32, u32) {
 /// parallel.
 ///
 /// Returns `false` if the block is not mode 1.
-fn bc7_mode1_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode1_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     if blk[0] & 0x3 != 0x2 {
         return false;
     }
@@ -1684,7 +1694,7 @@ fn bc7_mode1_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
 /// opaque alpha. Same argument as [`bc7_mode1_block`].
 ///
 /// Returns `false` if the block is not mode 3.
-fn bc7_mode3_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode3_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     if blk[0] & 0xf != 0x8 {
         return false;
     }
@@ -1775,7 +1785,7 @@ fn bc7_mode3_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
 /// opaque.
 ///
 /// Returns `false` if the block is not mode 7.
-fn bc7_mode7_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode7_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     if blk[0] != 0x80 {
         return false;
     }
@@ -2145,7 +2155,7 @@ mod bc7_mode4_tests {
 
 /// Subset assignment for BC7s 64 three-subset partitions, two bits per
 /// pixel in raster order. Derived from the spec table.
-const BC7_P3_SUBSET: [u32; 64] = [
+pub(super) const BC7_P3_SUBSET: [u32; 64] = [
     0xaa685050, 0x6a5a5040, 0x5a5a4200, 0x5450a0a8, 0xa5a50000, 0xa0a05050, 0x5555a0a0, 0x5a5a5050,
     0xaa550000, 0xaa555500, 0xaaaa5500, 0x90909090, 0x94949494, 0xa4a4a4a4, 0xa9a59450, 0x2a0a4250,
     0xa5945040, 0x0a425054, 0xa5a5a500, 0x55a0a0a0, 0xa8a85454, 0x6a6a4040, 0xa4a45000, 0x1a1a0500,
@@ -2159,7 +2169,7 @@ const BC7_P3_SUBSET: [u32; 64] = [
 /// Pixel indices carrying the fix-up index for subsets 1 and 2, per
 /// partition. Subset 0s fix-up is always pixel 0. All three store one bit
 /// fewer, so all three shorten the index stream.
-const BC7_P3_ANCHOR: [[u8; 2]; 64] = [
+pub(super) const BC7_P3_ANCHOR: [[u8; 2]; 64] = [
     [3, 15],
     [3, 8],
     [15, 8],
@@ -2249,7 +2259,7 @@ fn bc7_p3_index_at(p: usize, anchors: [u8; 2], bits: u32) -> (u32, u32) {
 /// arithmetic, so the sixteen reads still become independent.
 ///
 /// Returns `false` if the block is not mode 0.
-fn bc7_mode0_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode0_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     if blk[0] & 0x1 != 0x1 {
         return false;
     }
@@ -2342,7 +2352,7 @@ fn bc7_mode0_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
 /// indices, opaque alpha.
 ///
 /// Returns `false` if the block is not mode 2.
-fn bc7_mode2_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
+pub(super) fn bc7_mode2_block(blk: &[u8], out: &mut [u8], pitch: usize) -> bool {
     if blk[0] & 0x7 != 0x4 {
         return false;
     }
