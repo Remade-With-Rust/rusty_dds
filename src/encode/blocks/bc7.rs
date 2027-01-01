@@ -764,6 +764,7 @@ pub(super) fn encode_bc7_mode6_inner(pixels: &[[u8; 4]; 16]) -> ([u8; 16], i64, 
     let mut best_fit: Option<Mode6Fit> = None;
     let (mut seeds, mut n_seeds) = bc7_mode6_seeds_base(ex, cm);
     let mut tried = 0usize;
+    let mut extras_done = false;
     loop {
         // Iterator adaptors rather than a range slice: `take`/`skip` yield only
         // what exists and cannot panic, where `seeds[tried..n_seeds]` carried a
@@ -782,13 +783,14 @@ pub(super) fn encode_bc7_mode6_inner(pixels: &[[u8; 4]; 16]) -> ([u8; 16], i64, 
         tried = n_seeds;
         // The extras cost ~11% of encode and win 6.4% of blocks. Spend them
         // only where the cheap seeds left error worth chasing.
-        if best_err <= SEED_EXTRA_ERR_GATE {
+        //
+        // Once only: the extras are a pure function of the block, so a second
+        // request could offer nothing but duplicates of the first.
+        if extras_done || best_err <= SEED_EXTRA_ERR_GATE {
             break;
         }
         bc7_mode6_seeds_extra(pixels, ex, span, &mut seeds, &mut n_seeds);
-        if n_seeds == tried {
-            break;
-        }
+        extras_done = true;
     }
     // Skip LS on near-solid blocks — seed endpoints already win.
     let do_ls = span > 8;
