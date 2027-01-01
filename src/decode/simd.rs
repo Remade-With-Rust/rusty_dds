@@ -561,25 +561,19 @@ const fn build_bc2_alpha() -> [[u8; 8]; 256] {
 
 static BC2_ALPHA: [[u8; 8]; 256] = build_bc2_alpha();
 
-/// `pshufb` selectors for two BC3 alpha pixels, indexed by the six bits holding
-/// their two 3-bit palette indices.
-///
-/// `0x80` makes `pshufb` emit zero, so the colour bytes come out clear and only
-/// the alpha positions carry a palette entry. Six bits rather than twelve keeps
-/// the table at 512 bytes instead of 64 KiB — two loads and an `unpacklo_epi64`
-/// per row are far cheaper than leaving L1.
-const fn build_bc3_sel() -> [[u8; 8]; 64] {
-    let mut t = [[0x80u8; 8]; 64];
-    let mut b = 0usize;
-    while b < 64 {
-        t[b][3] = (b & 0x7) as u8;
-        t[b][7] = ((b >> 3) & 0x7) as u8;
-        b += 1;
+/// `pshufb` selectors moving four of sixteen alpha bytes to the alpha positions
+/// of one pixel row, colour bytes zero.
+const fn build_alpha_rows() -> [[u8; 16]; 4] {
+    let mut t = [[0x80u8; 16]; 4];
+    let mut p = 0usize;
+    while p < 16 {
+        t[p / 4][p % 4 * 4 + 3] = p as u8;
+        p += 1;
     }
     t
 }
 
-static BC3_SEL: [[u8; 8]; 64] = build_bc3_sel();
+static ALPHA_ROWS: [[u8; 16]; 4] = build_alpha_rows();
 
 /// Decode a whole BC2 surface: BC1 colour, with 4-bit alpha folded in before the
 /// store.
@@ -696,7 +690,8 @@ unsafe fn bc3_alpha_xmm(a0: u8, a1: u8) -> __m128i {
 /// Same defect as BC2 — sixteen byte read-modify-writes over the colour words,
 /// measured at **26% of BC3 decode** (0.2734 ms against 0.2031 stubbed) — and
 /// the same fix. The alpha palette is eight bytes, so it rides in the low half
-/// of a register and `pshufb` selects from it directly.
+/// of a register: one `pshufb` by the unpacked indices gives the block's sixteen
+/// alphas and one more per row drops them into place.
 ///
 /// # Safety
 ///
@@ -727,6 +722,9 @@ pub(super) unsafe fn bc3_blocks_ssse3(
             let aidx = u64::from_le_bytes([
                 blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7],
             ]) >> 16;
+            // All sixteen alpha bytes from one lookup, as every index is 0..=7
+            // and so selects one of the eight palette bytes.
+            let alphas = _mm_shuffle_epi8(apal, idx_spread_ssse3(aidx));
             let o = (by * 4 * out_w + bx * 4) * 4;
             for row in 0..4usize {
                 let colour = _mm_shuffle_epi8(
@@ -735,17 +733,10 @@ pub(super) unsafe fn bc3_blocks_ssse3(
                         BC1_SEL[((cidx >> (8 * row)) & 0xff) as usize].as_ptr() as *const __m128i
                     ),
                 );
-                // Twelve index bits per row, split into two six-bit lookups.
-                let sh = 12 * row;
-                let sel = _mm_unpacklo_epi64(
-                    _mm_loadl_epi64(
-                        BC3_SEL[((aidx >> sh) & 0x3f) as usize].as_ptr() as *const __m128i
-                    ),
-                    _mm_loadl_epi64(
-                        BC3_SEL[((aidx >> (sh + 6)) & 0x3f) as usize].as_ptr() as *const __m128i
-                    ),
+                let alpha = _mm_shuffle_epi8(
+                    alphas,
+                    _mm_loadu_si128(ALPHA_ROWS[row].as_ptr() as *const __m128i),
                 );
-                let alpha = _mm_shuffle_epi8(apal, sel);
                 _mm_storeu_si128(
                     dst.add(o + row * pitch) as *mut __m128i,
                     _mm_or_si128(colour, alpha),
