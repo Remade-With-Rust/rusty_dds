@@ -428,18 +428,38 @@ pub(super) fn lattice_refine_bc1(
     if c0 <= c1 {
         return; // 3-color/punch block: lattice targets 4-color mode only.
     }
-    // REFUTED (2026-08-26): batching the round's candidates into ONE
-    // `#[target_feature]` crossing — candidate list frozen per round, the
-    // strict-`<` acceptance chain replayed inside the kernel, pixels widened
-    // once — measured byte-identical and DEAD FLAT (1.00x, best-of-15, 4096
-    // seeded gradient blocks; a v1 that called the fit per candidate through a
-    // non-inlined internal `#[target_feature]` call was 0.85x). Mechanism:
-    // this fit core is ~109 instructions — heavy enough to amortize its own
-    // call boundary — and the dispatch flag is one relaxed byte, so there was
-    // nothing left to win. The 26.7%-boundary law is for LIGHT kernels; do not
-    // re-attempt without a per-fit cost model saying otherwise.
-    let (mut c0, mut c1) = (c0, c1);
-    for _round in 0..bc1_lattice_rounds() {
+    // Batching the round's candidates only to save the call boundary was tried
+    // (2026-08-26) and measured flat. The kernel below is a different shape: it
+    // shares the work BETWEEN candidates, which differ in one channel of one
+    // endpoint, and fits indices once, for the final pair.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        let rounds = bc1_lattice_rounds();
+        if let Some((blk, e)) =
+            simd::lattice::bc1_lattice_avx2(pixels, c0, c1, psq, *best_err, rounds)
+        {
+            *best = blk;
+            *best_err = e;
+        }
+        return;
+    }
+    lattice_refine_bc1_scalar(pixels, psq, bc1_lattice_rounds(), best, best_err);
+}
+
+/// One candidate at a time: the fallback for, and the oracle of, the AVX2
+/// climb. Kept OUT of line, as the other fallback arms are.
+#[cold]
+#[inline(never)]
+pub(super) fn lattice_refine_bc1_scalar(
+    pixels: &[[u8; 4]; 16],
+    psq: i32,
+    rounds: u32,
+    best: &mut [u8; 8],
+    best_err: &mut i32,
+) {
+    let mut c0 = u16::from_le_bytes([best[0], best[1]]);
+    let mut c1 = u16::from_le_bytes([best[2], best[3]]);
+    for _round in 0..rounds {
         let prev = *best_err;
         // (endpoint base, other endpoint, contract direction)
         for (base, other, up) in [(c0, c1, false), (c1, c0, true)] {

@@ -15,6 +15,9 @@
 pub(super) mod m1;
 
 #[cfg(target_arch = "x86_64")]
+pub(super) mod lattice;
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 /// SSE of sixteen samples against an eight-entry palette addressed by sixteen
 /// packed 3-bit indices.
