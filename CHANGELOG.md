@@ -5,6 +5,20 @@ figure is reproducible from the repo with the command given beside it.
 
 ## [0.11.7](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.6...v0.11.7) - 2027-01-01
 
+### Performance
+
+Byte-identical output throughout. Against 0.11.6 on one core of an i7-14650HX
+(`cargo run --release --manifest-path bench/paired/Cargo.toml`):
+
+- Encode: BC1, BC3 and BC7 1.8-2.0x, BC4 and BC5 1.6x, BC6H 3.7x; with RDO, BC1 1.1x and BC7 1.2x.
+- Decode to RGBA8: BC1 2.7x, BC2 2.3x, BC3 1.8x, BC7 5.2x; BC4 and BC5 unchanged.
+- Decode to float: BC1, BC2 and BC3 1.4x, BC4 3.1x, BC5 3.7x, BC7 3.2x.
+- These gains need AVX2, chosen at run time. Other CPUs and builds without `simd` use the scalar code.
+
+### Changed
+
+- `rusty_zstd` 0.5.11 (feature `ktx2-zstd`): Zstandard-compressed KTX2 files open 1.2-1.5x as fast.
+
 ### Other
 
 - performance of 0.11.7 against 0.11.6
@@ -63,11 +77,6 @@ figure is reproducible from the repo with the command given beside it.
 - *(bc6h)* quantize endpoints by closed form
 - *(bc6h)* skip the second fit when the refit keeps the endpoint pair
 - *(bc6h)* pack one-colour blocks without a palette, fit or refit
-- 8,200 active installs
-- 8,075 active installs
-- 5,635 active installs
-- 5,625 active installs
-- 5,039 active installs
 
 ## [0.11.6](https://github.com/Remade-With-Rust/rusty_dds/compare/v0.11.5...v0.11.6) - 2026-11-25
 
