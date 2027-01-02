@@ -74,7 +74,7 @@ astc = []
 # (`astc::internals`) to the differential harness in tools/astc-harness.
 # Not a stable API.
 __astc_internals = ["astc"]
-# Read Zstandard-supercompressed KTX 2.0 files (scheme 2) through the pure-Rust
+# Read and write Zstandard-supercompressed KTX 2.0 files (scheme 2) through the pure-Rust
 # `rusty_zstd`. Raises the MSRV to 1.85 when enabled.
 ktx2-zstd = ["astc", "dep:rusty_zstd"]
 # Read zlib-supercompressed KTX 2.0 files (scheme 3) through the pure-Rust

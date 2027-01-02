@@ -68,3 +68,9 @@ name = "astc_encode_roundtrip"
 path = "fuzz_targets/astc_encode_roundtrip.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "ktx2"
+path = "fuzz_targets/ktx2.rs"
+test = false
+doc = false

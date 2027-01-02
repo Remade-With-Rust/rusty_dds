@@ -1,4 +1,4 @@
-//! Unified CLI: `rusty-dds info|decode|encode|retag`
+//! Unified CLI: `rusty-dds info|decode|encode|retag|convert`
 //!
 //! ```text
 //! cargo run --bin rusty-dds -- info texture.dds
@@ -10,7 +10,7 @@
 use rusty_dds::*;
 use std::env;
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         "decode" => cmd_decode(&args),
         "encode" => cmd_encode(&args),
         "retag" => cmd_retag(&args),
+        "convert" => cmd_convert(&args),
         other => {
             eprintln!("unknown command: {other}");
             print_help();
@@ -50,10 +51,14 @@ Usage:
                    [--profile srgb|ldr] [-o out.rgba]
   rusty-dds encode --width W --height H --format <name> <pixels.rgba> [-o out.dds]
                    [--mips N] [--depth D] [--array N] [--cubemap]
+                   (-o out.ktx2, for bc1 to bc7: linear, or [--srgb] for colours)
   rusty-dds encode --width W --height H --format astc --block 6x6
                    [--preset fastest|fast|medium|thorough] [--profile srgb|ldr]
                    <pixels.rgba> -o out.astc|out.ktx|out.ktx2|out.dds
   rusty-dds retag  <file.dds> <DxgiFormat>
+  rusty-dds convert <file.dds|.ktx2> <out.dds|.ktx2> [--srgb|--linear] [--zstd LEVEL]
+                   BC1 to BC7, without encoding again; the options are for .ktx2
+                   DXT1 to DXT5 files count as sRGB: give --linear for normals and data
 
 Formats: bc1 bc2 bc3 bc4u bc4s bc5u bc5s bc7 rgba8 bgra8 astc
 Retag examples: BC7_UNorm  BC7_UNorm_sRGB  BC1_UNorm  R8G8B8A8_UNorm
@@ -212,12 +217,13 @@ fn cmd_encode(args: &[String]) -> ExitCode {
     let mut mips = 1u32;
     let mut array = 1u32;
     let mut cubemap = false;
+    let mut srgb = false;
     let mut format = None;
     let mut input = None;
     let mut out = None;
     let mut block = String::from("6x6");
     let mut preset = String::from("medium");
-    let mut profile = String::from("srgb");
+    let mut profile: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -231,7 +237,7 @@ fn cmd_encode(args: &[String]) -> ExitCode {
             }
             "--profile" => {
                 i += 1;
-                profile = args.get(i).cloned().unwrap_or_default();
+                profile = Some(args.get(i).cloned().unwrap_or_default());
             }
             "--width" => {
                 i += 1;
@@ -254,6 +260,7 @@ fn cmd_encode(args: &[String]) -> ExitCode {
                 array = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
             }
             "--cubemap" => cubemap = true,
+            "--srgb" => srgb = true,
             "--format" | "-f" => {
                 i += 1;
                 format = args.get(i).cloned();
@@ -278,8 +285,13 @@ fn cmd_encode(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     if fmt_name.eq_ignore_ascii_case("astc") {
+        if srgb {
+            eprintln!("--srgb is for bc1 to bc7; for astc use --profile srgb");
+            return ExitCode::from(2);
+        }
         #[cfg(feature = "astc")]
         {
+            let profile = profile.as_deref().unwrap_or("srgb");
             let pixels = match fs::read(&in_path) {
                 Ok(p) => p,
                 Err(e) => {
@@ -292,7 +304,7 @@ fn cmd_encode(args: &[String]) -> ExitCode {
                 p.set_extension("astc");
                 p.display().to_string()
             });
-            return astc_encode(&pixels, w, h, &block, &preset, &profile, &out_path);
+            return astc_encode(&pixels, w, h, &block, &preset, profile, &out_path);
         }
         #[cfg(not(feature = "astc"))]
         {
@@ -300,6 +312,10 @@ fn cmd_encode(args: &[String]) -> ExitCode {
             eprintln!("this build has no `astc` feature");
             return ExitCode::from(2);
         }
+    }
+    if profile.is_some() {
+        eprintln!("--profile is for astc; for .ktx2 output use --srgb");
+        return ExitCode::from(2);
     }
     let Some(content) = DecodeContent::from_name(&fmt_name) else {
         eprintln!("unknown --format {fmt_name} (try bc1, bc7, rgba8, …)");
@@ -335,15 +351,16 @@ fn cmd_encode(args: &[String]) -> ExitCode {
         p.set_extension("dds");
         p.display().to_string()
     });
-    let mut file = match File::create(&out_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("create {out_path}: {e}");
-            return ExitCode::FAILURE;
+    let mut options = Ktx2Options::new();
+    if srgb {
+        if !is_ktx2_path(&out_path) {
+            eprintln!("--srgb is for .ktx2 output; for .dds use retag");
+            return ExitCode::from(2);
         }
-    };
-    if let Err(e) = dds.write(&mut file) {
-        eprintln!("write: {e}");
+        options = options.with_srgb(true);
+    }
+    if let Err(e) = write_texture(&dds, &out_path, &options) {
+        eprintln!("{e}");
         return ExitCode::FAILURE;
     }
     println!("wrote {out_path} ({})", content.name());
@@ -417,9 +434,112 @@ fn parse_dxgi_tag(tag: &str) -> Option<DxgiFormat> {
     })
 }
 
+/// A DDS file, or a KTX2 file with a BC texture.
 fn read_dds(path: &str) -> Result<Dds, String> {
     let mut file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut magic = [0u8; 12];
+    let is_ktx2 = file.read_exact(&mut magic).is_ok() && magic == KTX2_MAGIC;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if is_ktx2 {
+        let mut bytes = Vec::new();
+        return file
+            .read_to_end(&mut bytes)
+            .map_err(Error::from)
+            .and_then(|_| Dds::from_ktx2(&bytes))
+            .map_err(|e| format!("read {path}: {e}"));
+    }
     Dds::read(&mut file).map_err(|e| format!("read {path}: {e}"))
+}
+
+const KTX2_MAGIC: [u8; 12] = *b"\xABKTX 20\xBB\r\n\x1A\n";
+
+fn is_ktx2_path(path: &str) -> bool {
+    has_extension(path, "ktx2")
+}
+
+fn has_extension(path: &str, ext: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Writes KTX2 or DDS, by the extension of `path`.
+fn write_texture(dds: &Dds, path: &str, options: &Ktx2Options) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    if is_ktx2_path(path) {
+        dds.write_ktx2(&mut bytes, options)
+    } else {
+        dds.write(&mut bytes)
+    }
+    .map_err(|e| format!("write {path}: {e}"))?;
+    fs::write(path, &bytes).map_err(|e| format!("write {path}: {e}"))
+}
+
+fn cmd_convert(args: &[String]) -> ExitCode {
+    let usage = "Usage: rusty-dds convert <file.dds|.ktx2> <out.dds|.ktx2> \
+                 [--srgb|--linear] [--zstd LEVEL]";
+    let mut paths = Vec::new();
+    let mut options = Ktx2Options::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--srgb" => options = options.with_srgb(true),
+            "--linear" => options = options.with_srgb(false),
+            #[cfg(feature = "ktx2-zstd")]
+            "--zstd" => {
+                i += 1;
+                let Some(level) = args.get(i).and_then(|s| s.parse().ok()) else {
+                    eprintln!("--zstd needs a level from 1 to 22");
+                    return ExitCode::from(2);
+                };
+                options = options.with_compression(Ktx2Compression::Zstd(level));
+            }
+            #[cfg(not(feature = "ktx2-zstd"))]
+            "--zstd" => {
+                eprintln!("this build has no `ktx2-zstd` feature");
+                return ExitCode::from(2);
+            }
+            s if !s.starts_with('-') => paths.push(s),
+            s => {
+                eprintln!("unknown convert arg: {s}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let &[from, to] = &paths[..] else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    if !is_ktx2_path(to) && !has_extension(to, "dds") {
+        eprintln!("{to}: the output must be .dds or .ktx2");
+        return ExitCode::from(2);
+    }
+    if !is_ktx2_path(to) && options != Ktx2Options::new() {
+        eprintln!("--srgb, --linear and --zstd are for .ktx2 output; for .dds use retag");
+        return ExitCode::from(2);
+    }
+    let dds = match read_dds(from) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = write_texture(&dds, to, &options) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let has_srgb_form = matches!(
+        dds.decode_content(),
+        Ok(DecodeContent::Bc1 | DecodeContent::Bc2 | DecodeContent::Bc3)
+    );
+    if is_ktx2_path(to) && options.srgb.is_none() && dds.header10.is_none() && has_srgb_form {
+        eprintln!("note: {from} names no colour space; written as sRGB. Use --linear for normals and data");
+    }
+    println!("wrote {to}");
+    ExitCode::SUCCESS
 }
 
 // ------------------------------------------------------------------ ASTC --
@@ -441,7 +561,11 @@ fn astc_input(bytes: &[u8]) -> Option<Result<AstcInput<'_>, Error>> {
         return Some(astc::KtxView::parse(bytes).map(AstcInput::Ktx));
     }
     if bytes.starts_with(&[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30]) {
-        return Some(astc::Ktx2View::parse(bytes).map(AstcInput::Ktx2));
+        // Other formats than ASTC go through `read_dds`.
+        return match astc::Ktx2View::parse(bytes) {
+            Err(Error::UnsupportedFormat) => None,
+            r => Some(r.map(AstcInput::Ktx2)),
+        };
     }
     None
 }

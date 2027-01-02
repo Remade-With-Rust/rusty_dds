@@ -11,13 +11,11 @@
 
 use super::{slice, surface_len, AstcSurface};
 use crate::astc::AstcFootprint;
+use crate::ktx2::{le32, le64, KTX2_ID};
 use crate::Error;
 
 const KTX1_ID: [u8; 12] = [
     0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
-];
-const KTX2_ID: [u8; 12] = [
-    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
 ];
 
 const GL_RGBA: u32 = 0x1908;
@@ -325,14 +323,6 @@ fn rd_at(b: &[u8], off: usize, be: bool) -> Result<u32, Error> {
     } else {
         u32::from_le_bytes(s)
     })
-}
-
-fn le32(b: &[u8], off: usize) -> Result<u32, Error> {
-    Ok(u32::from_le_bytes(slice(b, off, 4)?.try_into().unwrap()))
-}
-
-fn le64(b: &[u8], off: usize) -> Result<u64, Error> {
-    Ok(u64::from_le_bytes(slice(b, off, 8)?.try_into().unwrap()))
 }
 
 /// A parsed KTX 2.0 file holding ASTC data, borrowed.

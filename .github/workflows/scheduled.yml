@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse, read_limited, encode_roundtrip, astc_decode, astc_container, astc_encode_roundtrip]
+        target: [parse, read_limited, encode_roundtrip, astc_decode, astc_container, astc_encode_roundtrip, ktx2]
     env:
       SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '2400' }}
     steps:
@@ -47,7 +47,7 @@ jobs:
         run: |
           mkdir -p "fuzz/corpus/${{ matrix.target }}"
           case "${{ matrix.target }}" in
-            parse|read_limited|astc_container)
+            parse|read_limited|astc_container|ktx2)
               find tests/fixtures -type f -size -256k -exec cp {} "fuzz/corpus/${{ matrix.target }}/" \; ;;
           esac
       - run: |

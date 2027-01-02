@@ -126,7 +126,8 @@ Full API documentation is on [docs.rs](https://docs.rs/rusty_dds).
 |---|:---:|:---:|
 | DDS, with and without the DX10 header | ✅ | ✅ |
 | `.astc` | ✅ | ✅ |
-| KTX and KTX2, with ASTC content | ✅ | ✅ |
+| KTX2, with BC1 to BC7 or ASTC content | ✅ | ✅ |
+| KTX, with ASTC content | ✅ | ✅ |
 
 The full list, with the exact DXGI and Direct3D names, is in [docs/formats.md](https://github.com/Remade-With-Rust/rusty_dds/blob/master/docs/formats.md).
 
@@ -175,6 +176,27 @@ let layout = EncodeLayout::flat_2d(DecodeContent::Bc1, 1024, 1024).with_rdo(Rdo:
 Average over 30 textures, compressed with deflate at level 8. The result is an ordinary BC1 or BC7 texture that any
 GPU or decoder can read. Encoding takes longer, so use it when you build a release.
 
+## KTX2
+
+BC textures read from and write to KTX2, the file format of glTF and many engines. The blocks are copied as they
+are, so nothing is encoded again:
+
+```rust
+use rusty_dds::{DecodeContent, Dds, EncodeLayout, Ktx2Options};
+
+let pixels = vec![200u8; 256 * 256 * 4];
+let texture = Dds::encode_from_rgba8(&pixels, EncodeLayout::flat_2d(DecodeContent::Bc7, 256, 256).with_mips(9))?;
+
+let mut file = Vec::new();
+texture.write_ktx2(&mut file, &Ktx2Options::new().with_srgb(true))?; // sRGB for colours, not for normals
+
+let same = Dds::from_ktx2(&file)?;
+# assert_eq!(same.data, texture.data);
+# Ok::<(), rusty_dds::Error>(())
+```
+
+With the feature `ktx2-zstd`, `.with_compression(Ktx2Compression::Zstd(19))` also compresses each mip level.
+
 ## Files you do not trust
 
 `Dds::read` reads to the end of the stream. For downloads, mods and other files from people you do not know, set
@@ -197,10 +219,10 @@ the library every week. To report a security problem, see [SECURITY.md](https://
 |---|:---:|---|
 | `decode` | ✅ | Decoding to 8-bit and floating-point pixels |
 | `encode` | ✅ | Encoding, mip levels and RDO |
-| `astc` | ✅ | ASTC, and `.astc`, KTX and KTX2 files |
+| `astc` | ✅ | ASTC, and `.astc`, KTX and KTX2 files with it |
 | `simd` | ✅ | AVX2 and NEON code, chosen at run time. The output is the same with and without it |
-| `ktx2-zstd` | — | KTX2 files compressed with Zstandard. Needs Rust 1.85 |
-| `ktx2-zlib` | — | KTX2 files compressed with zlib. Needs Rust 1.75 |
+| `ktx2-zstd` | — | KTX2 files compressed with Zstandard: reading, and writing with BC textures. Needs Rust 1.85 |
+| `ktx2-zlib` | — | Reading KTX2 files compressed with zlib. Needs Rust 1.75 |
 
 For a small loader with no `unsafe` code:
 
