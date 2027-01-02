@@ -14,7 +14,7 @@ Three kinds of types:
 - **Can grow.** Marked `#[non_exhaustive]`: `Error`, `DxgiFormat`, `D3DFormat`,
   `DecodeContent`, `HdrDecodeContent`, `EncodeLayout`, `EncodeQuality`, `Rdo`,
   `DecodeOptions`, `SingleChannel`, `ImageRgba8`, `ImageRgbaF32`, `SurfaceView`,
-  `UploadPlan`, `GpuFormat` and the ASTC option, report and container types.
+  `UploadPlan`, `GpuFormat`, `Ktx2Options`, `Ktx2Compression` and the ASTC option, report and container types.
   Match them with a `_` arm and build them with their constructors.
 - **Fixed by the file format.** `Header10`, `PixelFormat`, `AlphaMode`,
   `D3D10ResourceDimension`, `CubemapFace`, `Dds` / `DdsView`. They keep exactly
@@ -46,6 +46,9 @@ WebAssembly.
 |---|---|
 | Patch (1.0.x) | identical |
 | Minor (1.x.0) | may change, for higher quality or a bug fix, and the changelog says so for each format |
+
+The bytes `write_ktx2` compresses with Zstandard may change in any release, when `rusty_zstd` compresses better.
+What they decompress to does not.
 
 If you cache encoded textures by source and settings, put the minor version in
 the key. A change to encoded bytes never changes whether a decoder can read

@@ -20,14 +20,16 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-//! Read, write, decode and encode DirectDraw Surface (`.dds`) textures, and ASTC
-//! textures in DDS, `.astc` and KTX files.
+//! Read, write, decode and encode DirectDraw Surface (`.dds`) textures, the same
+//! BC1 to BC7 textures in KTX2 files, and ASTC textures in DDS, `.astc` and KTX
+//! files.
 //!
 //! - [`Dds`] owns a texture; [`DdsView`] borrows one from bytes you already have.
 //! - [`SubresourceId`] names one mip level, layer and face of it.
 //! - [`Dds::decode_rgba8`] and [`Dds::decode_rgba_f32`] give pixels.
 //! - [`Dds::encode_from_rgba8`] with an [`EncodeLayout`] makes a texture.
 //! - [`Dds::upload_plan_compressed`] says how to copy one to a GPU.
+//! - [`Dds::from_ktx2`] and [`Dds::write_ktx2`] read and write KTX2 files.
 //! - The [`astc`] module decodes and encodes ASTC and reads its containers.
 //!
 //! ```
@@ -54,8 +56,8 @@
 //! | `encode` | yes | Encoding BC1 to BC7, with optional rate-distortion optimization |
 //! | `astc` | yes | The [`astc`] module; needs `decode`, and `encode` to encode |
 //! | `simd` | yes | AVX2 and NEON code, chosen at run time; same output. Off: no `unsafe` in the crate |
-//! | `ktx2-zstd` | no | Zstandard-compressed KTX2 files; needs Rust 1.85 |
-//! | `ktx2-zlib` | no | zlib-compressed KTX2 files; needs Rust 1.75 |
+//! | `ktx2-zstd` | no | Reading Zstandard-compressed KTX2 files, and writing them with BC textures; needs Rust 1.85 |
+//! | `ktx2-zlib` | no | Reading zlib-compressed KTX2 files; needs Rust 1.75 |
 //!
 //! Reading and writing files, surfaces and GPU upload plans are always there.
 //! Features whose name starts with `__` are not part of the API.
@@ -115,6 +117,9 @@ pub use header10::{AlphaMode, D3D10ResourceDimension, Header10, MiscFlag};
 
 mod surface;
 pub use surface::{CubemapFace, SubresourceId, SurfaceView, SurfaceViewMut};
+
+mod ktx2;
+pub use ktx2::{Ktx2Compression, Ktx2Options};
 
 mod content;
 pub use content::{DecodeContent, HdrDecodeContent, ImageRgba8, ImageRgbaF32};

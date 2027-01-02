@@ -41,6 +41,8 @@ cargo +nightly fuzz run parse ../tests/fixtures
   Contract: `Ok` or `Err`, never a panic.
 - **`read_limited`** — that the byte budget is a real ceiling, not advisory, and
   that it can only ever reject on *size*, never on structure.
+- **`ktx2`** — KTX2 files with BC textures: never a panic, the size limit holds,
+  and what was read writes and reads back the same. Stable half: `tests/ktx2_bc.rs`.
 - **`encode_roundtrip`** — that the encoder never emits a payload its own
   decoder rejects, at any layout, quality or `Rdo` strength.
 

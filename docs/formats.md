@@ -123,6 +123,28 @@ behind an optional feature: `ktx2-zstd` (pure-Rust `rusty_zstd`, needs Rust 1.85
 and `ktx2-zlib` (pure-Rust `rusty_zlib`, needs Rust 1.75).
 BasisLZ/UASTC transcoding is out of scope.
 
+## KTX 2.0 with BC textures
+
+`Dds::from_ktx2`, `Dds::from_ktx2_limited` and `write_ktx2`, always available. The result of reading is a `Dds`,
+so everything above works on it.
+
+| KTX2 | Read | Write |
+|---|:---:|:---:|
+| `VK_FORMAT_BC1_RGBA_*`, `BC2_*`, `BC3_*`, `BC7_*`, `UNORM` and `SRGB` | ✅ | ✅ |
+| `VK_FORMAT_BC1_RGB_*` | ✅ as BC1 with `AlphaMode::Opaque` | ✅ from that |
+| `VK_FORMAT_BC4_*`, `BC5_*`, `UNORM` and `SNORM` | ✅ | ✅ |
+| `VK_FORMAT_BC6H_UFLOAT_BLOCK`, `BC6H_SFLOAT_BLOCK` | ✅ | ✅ |
+| Mip levels, array layers, cubemaps, cubemap arrays, volumes | ✅ | ✅ |
+| Zstandard (scheme 2), feature `ktx2-zstd` | ✅ | ✅ |
+| zlib (scheme 3), feature `ktx2-zlib` | ✅ | — |
+| BasisLZ, UASTC, `VK_FORMAT_UNDEFINED`, uncompressed formats | — | — |
+
+`tests/ktx2_bc.rs` compares the headers and Data Format Descriptors with files made by Khronos' `ktx` 4.4.2.
+DXT1 to DXT5 files without a DX10 header do not say whether their colours are sRGB; they are written as sRGB unless
+`Ktx2Options::with_srgb(false)` or `convert --linear` says otherwise. Use that for normals and other data.
+
+Key/value data is not kept; a written file has only `KTXwriter`.
+
 ## Explicitly unsupported (today)
 
 | Format family | Status |
@@ -157,7 +179,7 @@ header whose declared geometry cannot exist yields `UnsupportedFormat` or
 | `encode` | ✅ | `encode_from_rgba8`, `encode_bc6h_uf16`, `EncodeLayout`, `Rdo` |
 | `simd` | ✅ | AVX2 encode kernels; byte-identical output. Off ⇒ `forbid(unsafe_code)` |
 | `astc` | ✅ | `rusty_dds::astc`: ASTC decode (with `decode`), encode (with `encode`), `.astc` / KTX 1.0 / KTX 2.0 containers, ASTC inside DDS. Pure Rust, no extra dependency |
-| `ktx2-zstd` | ❌ | Zstandard-supercompressed KTX 2.0 (`astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zstd`; raises the MSRV to 1.85 |
-| `ktx2-zlib` | ❌ | zlib-supercompressed KTX 2.0 (`astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zlib`; raises the MSRV to 1.75 |
+| `ktx2-zstd` | ❌ | Zstandard-compressed KTX 2.0: reading (`Dds::from_ktx2`, `astc::ktx::ktx2_inflate`) and writing BC textures (`Ktx2Compression::Zstd`), via the pure-Rust `rusty_zstd`; raises the MSRV to 1.85 |
+| `ktx2-zlib` | ❌ | Reading zlib-compressed KTX 2.0 (`Dds::from_ktx2`, `astc::ktx::ktx2_inflate`) via the pure-Rust `rusty_zlib`; raises the MSRV to 1.75 |
 | `__tuning` | ❌ | **Development only.** Re-opens the frozen encoder constants (BCn and the ASTC search limits) to `RUSTY_DDS_*` environment overrides. Never enable in a shipped build — encoder output would stop being a pure function of its inputs. |
-| _(none)_ | — | container + surfaces + `UploadPlan` + `decode_content()` classification |
+| _(none)_ | — | container + surfaces + `UploadPlan` + `decode_content()` classification; KTX2 with BC textures |
